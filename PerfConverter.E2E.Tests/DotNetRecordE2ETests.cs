@@ -1,11 +1,15 @@
+using System.Text.RegularExpressions;
+using Temp.Schema;
+
 namespace PerfConverter.E2E.Tests;
 
 public sealed partial class IntelPtPipelineE2ETests
 {
     /// <summary>
     /// Runs the whole agent-facing workflow on a real .NET program: <c>CLI record -- dotnet app.dll</c>
-    /// (Intel PT + jitdump + perf inject --jit + conversion + stack reconstruction), then checks that the
-    /// managed call tree Main -> Outer x200 -> Middle x400 -> Leaf x800 comes back from the Parquet output.
+    /// (Intel PT + jitdump + code snapshot repair + perf inject --jit + conversion + stack reconstruction),
+    /// then checks exact managed call counts (see Targets/dotnet/Program.cs) for direct calls, interface
+    /// dispatch, exceptions, async continuations and locks.
     /// </summary>
     [Test]
     public async Task DotNetRecord_ReconstructsManagedCallTree()
@@ -41,52 +45,85 @@ public sealed partial class IntelPtPipelineE2ETests
                 "--", "dotnet", Path.Combine(targetBin, "E2EDotNetTarget.dll")
             ],
             work.Path,
-            TimeSpan.FromMinutes(20),
+            TimeSpan.FromMinutes(30),
             assertSuccess: false);
 
         if (record.ExitCode != 0 && IsPermissionFailure(record))
             Assert.Ignore(CombinedOutput(record));
         Assert.That(record.ExitCode, Is.EqualTo(0), CombinedOutput(record));
+        Log(record.StandardError);
 
         var parquet = Path.Combine(traceDirectory, "parquet");
         Assert.That(Directory.EnumerateFiles(Path.Combine(traceDirectory, "jit"), "jitted-*.so"), Is.Not.Empty, "perf inject --jit produced no JIT images");
+        Assert.That(Directory.EnumerateFiles(Path.Combine(traceDirectory, "jit"), "code-*.snapshot"), Is.Not.Empty, "the code snapshot startup hook did not run");
         Assert.That(File.Exists(Path.Combine(parquet, "views.sql")), Is.True);
-        Assert.That(File.Exists(Path.Combine(parquet, "README.md")), Is.True);
+        Assert.That(File.Exists(Path.Combine(parquet, "decode_errors.parquet")), Is.True);
 
         var frames = StackFrameReader.Read(Path.Combine(parquet, "stack_frames.parquet"));
-        var symbols = SourceLocationReader.Read(Path.Combine(parquet, "source_locations.parquet"))
-            .ToDictionary(static pair => pair.Key, static pair => pair.Value.Symbol);
+        var locations = SourceLocationReader.Read(Path.Combine(parquet, "source_locations.parquet"));
         var framesById = frames.ToDictionary(static frame => frame.FrameId);
 
         string? MethodOf(StackFrame frame)
         {
-            var symbol = symbols.GetValueOrDefault(frame.LocationId);
-            if (symbol is null)
+            var symbol = locations.GetValueOrDefault(frame.LocationId).Symbol;
+            if (symbol is null || !symbol.Contains("[E2EDotNetTarget]", StringComparison.Ordinal))
                 return null;
 
-            // 'int64 [E2EDotNetTarget] E2ETarget::Leaf(int32)[OptimizedTier1]' -> 'Leaf'
-            var marker = symbol.IndexOf("E2ETarget::", StringComparison.Ordinal);
-            if (marker < 0)
-                return null;
-
-            var name = symbol[(marker + "E2ETarget::".Length)..];
-            return name[..name.IndexOf('(')];
+            // 'instance float64 [E2EDotNetTarget] Circle::Area()[OptimizedTier1]' -> 'Circle::Area'
+            var match = MethodName().Match(symbol);
+            return match.Success ? match.Groups[1].Value : null;
         }
 
-        var edges = frames
+        // A call is a frame that starts at the method's first instruction because of a call; catch funclets and
+        // code resumed after a catch start mid-method.
+        // An OSR body ([...OSR] tier) is entered by the runtime's on-stack replacement transition in the middle of
+        // an invocation that already has its frame, never by a call.
+        bool IsEntry(StackFrame frame)
+        {
+            var location = locations.GetValueOrDefault(frame.LocationId);
+            return frame.StartReason == StackFrameBoundaryReason.Call &&
+                   location.SymbolOffset == 0 &&
+                   location.Symbol?.EndsWith("OSR]", StringComparison.Ordinal) != true;
+        }
+
+        var entries = frames.Where(IsEntry).ToList();
+        var calls = entries
+            .Select(MethodOf)
+            .Where(static method => method is not null)
+            .GroupBy(static method => method!)
+            .ToDictionary(static group => group.Key, static group => group.Count());
+        var edges = entries
             .Where(static frame => frame.ParentFrameId != 0)
             .Select(frame => (Parent: MethodOf(framesById[frame.ParentFrameId]), Child: MethodOf(frame)))
             .Where(static edge => edge.Child is not null)
             .GroupBy(static edge => $"{edge.Parent ?? "?"}->{edge.Child}")
             .ToDictionary(static group => group.Key, static group => group.Count());
-        var report = string.Join(", ", edges.OrderBy(static pair => pair.Key).Select(static pair => $"{pair.Key}={pair.Value}"));
-        Log($"managed call edges: {report}");
+        var report = "calls: " + string.Join(", ", calls.OrderBy(static pair => pair.Key).Select(static pair => $"{pair.Key}={pair.Value}")) +
+                     "\nedges: " + string.Join(", ", edges.OrderBy(static pair => pair.Key).Select(static pair => $"{pair.Key}={pair.Value}"));
+        Log(report);
 
-        // Exact where nothing interferes; a few calls may be attributed to runtime helpers around
-        // on-stack replacement (OSR) transitions, hence the tolerance on the deeper edges.
-        Assert.That(edges.GetValueOrDefault("Main->Outer"), Is.EqualTo(200), report);
-        Assert.That(edges.GetValueOrDefault("Outer->Middle"), Is.InRange(392, 400), report);
-        Assert.That(edges.GetValueOrDefault("Middle->Leaf"), Is.InRange(780, 800), report);
-        Assert.That(frames.Where(frame => MethodOf(frame) == "Leaf").Count(), Is.InRange(790, 810), report);
+        Assert.Multiple(() =>
+        {
+            Assert.That(calls.GetValueOrDefault("E2ETarget::Outer"), Is.EqualTo(200), report);
+            Assert.That(calls.GetValueOrDefault("E2ETarget::Middle"), Is.EqualTo(400), report);
+            Assert.That(calls.GetValueOrDefault("E2ETarget::Leaf"), Is.EqualTo(800), report);
+            // The parent of a frame can be lost next to a trace gap; call counts above are exact.
+            Assert.That(edges.GetValueOrDefault("E2ETarget::Outer->E2ETarget::Middle"), Is.InRange(396, 400), report);
+
+            Assert.That(calls.GetValueOrDefault("E2ETarget::TotalArea"), Is.EqualTo(10), report);
+            Assert.That(calls.GetValueOrDefault("Circle::Area"), Is.EqualTo(250), report);
+            Assert.That(calls.GetValueOrDefault("Square::Area"), Is.EqualTo(250), report);
+
+            Assert.That(calls.GetValueOrDefault("Parser::ParseAll"), Is.EqualTo(1), report);
+            Assert.That(calls.GetValueOrDefault("Parser::TryParseOrThrow"), Is.EqualTo(30), report);
+
+            Assert.That(calls.GetValueOrDefault("Worker::RunAsync"), Is.EqualTo(4), report);
+            Assert.That(calls.GetValueOrDefault("Worker::Step"), Is.EqualTo(40), report);
+
+            Assert.That(calls.GetValueOrDefault("Bank::Deposit"), Is.EqualTo(400), report);
+        });
     }
+
+    [GeneratedRegex(@"([A-Za-z0-9_+<>`]+::[A-Za-z0-9_<>]+)\(")]
+    private static partial Regex MethodName();
 }

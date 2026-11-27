@@ -97,7 +97,8 @@ public sealed class Processor : IDisposable
             if (frame.EndReason is StackFrameBoundaryReason.Return
                 or StackFrameBoundaryReason.TraceEnd
                 or StackFrameBoundaryReason.AuxLoss
-                or StackFrameBoundaryReason.EndOfInput)
+                or StackFrameBoundaryReason.EndOfInput
+                or StackFrameBoundaryReason.Unwound)
             {
                 endpoints.Add(new StackFrameEndpoint(frame.EndTime, frame.EndTrace, frame.Depth, IsBegin: false, frame));
             }

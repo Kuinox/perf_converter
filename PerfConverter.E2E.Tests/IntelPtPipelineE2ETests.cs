@@ -188,7 +188,8 @@ public sealed partial class IntelPtPipelineE2ETests
         if (frame.StartReason != StackFrameBoundaryReason.TraceResume)
             yield return new StackEndpoint(frame.StartTime, frame.StartTrace, frame.Depth, frame.FrameId, IsBegin: true, frame);
 
-        if (frame.EndReason == StackFrameBoundaryReason.Return)
+        // Unwound frames really ended (a caller returned past them); trace-end/end-of-input frames stay open.
+        if (frame.EndReason is StackFrameBoundaryReason.Return or StackFrameBoundaryReason.Unwound)
             yield return new StackEndpoint(frame.EndTime, frame.EndTrace, frame.Depth, frame.FrameId, IsBegin: false, frame);
     }
 
@@ -858,13 +859,14 @@ public sealed partial class IntelPtPipelineE2ETests
             using var stream = File.OpenRead(path);
             using var reader = SourceLocationRowSchema.CreateRowReader(
                 stream,
-                SourceLocationRowSchema.Projection.Id | SourceLocationRowSchema.Projection.Symbol);
+                SourceLocationRowSchema.Projection.Id | SourceLocationRowSchema.Projection.Symbol | SourceLocationRowSchema.Projection.SymbolOffset);
 
             foreach (var row in reader)
             {
                 var symbol = row.Symbol;
                 rows[row.Id] = new SourceLocation(
-                    symbol.IsNull || symbol.Value.IsEmpty ? null : Encoding.UTF8.GetString(symbol.Value));
+                    symbol.IsNull || symbol.Value.IsEmpty ? null : Encoding.UTF8.GetString(symbol.Value),
+                    row.SymbolOffset);
             }
 
             return rows;
@@ -924,7 +926,7 @@ public sealed partial class IntelPtPipelineE2ETests
         StackFrameBoundaryReason EndReason,
         ulong ParentFrameId = 0);
 
-    readonly record struct SourceLocation(string? Symbol);
+    readonly record struct SourceLocation(string? Symbol, uint SymbolOffset = 0);
 
     readonly record struct SampledStack(
         ulong Time,

@@ -7,5 +7,11 @@ public enum StackFrameBoundaryReason : byte
     Return = 2,
     TraceEnd = 3,
     AuxLoss = 4,
-    EndOfInput = 5
+    EndOfInput = 5,
+
+    /// <summary>
+    /// The frame never returned on its own: a return from one of its callers was seen first
+    /// (tail jump, longjmp, exception unwinding, or a call that was really a jump). It ends at that return.
+    /// </summary>
+    Unwound = 6
 }

@@ -23,6 +23,7 @@ directory instead; you do not need this code base.
 | `StackFixer` | `StackFrameReconstruction.Run`: rebuilds call stacks from branches → `stack_frames.parquet` (with `parentFrameId`). Also a standalone exe. |
 | `PerfCapture` | builds and runs `perf record`/`perf inject` command lines (`PerfCapturePlanBuilder`, `DotNetPerfMapOptions`). |
 | `PerfToPerfetto` | stack frames → Perfetto trace. |
+| `CodeSnapshotHook` | net8.0 startup hook loaded into traced .NET apps; snapshots JIT/stub code at exit. |
 | `Plank` (submodule) | Parquet reader/writer. |
 | `*.Tests`, `PerfConverter.E2E.Tests` | unit tests; E2E records real programs with Intel PT (C targets + `Targets/dotnet`). |
 
@@ -56,6 +57,12 @@ Intel PT AUX buffers hit the locked-memory limit ("Permission error mapping page
   readers and `CLI/QueryKit.cs` (views + generated README) together.
 - **.NET + Intel PT** needs `JITDUMP_USE_ARCH_TIMESTAMP=1` (perf rejects `-k` with intel_pt) and
   `DOTNET_PerfMapStubGranularity=2` (otherwise the jitdump is truncated). See `PerfCapture/DotNetPerfMapOptions.cs`.
+- The runtime's jitdump is not enough for Intel PT: some stubs are logged shorter than their code (VSD resolve
+  stubs, R2R delay-load helpers) and the write barrier is rewritten after logging. `CodeSnapshotHook` (startup
+  hook) dumps anonymous executable memory at exit and `CLI/JitDumpAugmenter.cs` fills/refreshes the jitdump
+  before `perf inject`. Measure changes here with `decode_errors.parquet` and exact call counts (E2E target).
+- Count calls with entry frames (`symbolOffset == 0` and start reason Call): catch funclets and code resumed after a
+  catch are frames that start mid-function.
 - `perf inject --jit` creates one `jitted-<pid>-<n>.so` per method (thousands). Never start a per-DSO external
   process for them (`IsPerfJitImage` in `ParquetSourceLocationPersistence`); it exhausted memory before.
 - `perf record` has no `--force`; `OverwriteOutput` deletes the old output in the runner instead.

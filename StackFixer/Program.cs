@@ -60,7 +60,7 @@ public static class StackFrameReconstruction
         processor.WriteRows(writer);
         writer.Complete();
 
-        return $"Wrote {outputFile}. Frames: {processor.Frames}, calls: {processor.Calls}, ignored calls: {processor.IgnoredCalls}, returns: {processor.Returns}, skipped returns: {processor.SkippedReturns}, ignored returns: {processor.IgnoredReturns}, resyncs: {processor.Resyncs}, dropped frames: {processor.DroppedFrames}, trace clips: {processor.TraceClips}, aux losses: {processor.AuxLossesApplied}";
+        return $"Wrote {outputFile}. Frames: {processor.Frames}, calls: {processor.Calls}, ignored calls: {processor.IgnoredCalls}, returns: {processor.Returns}, skipped returns: {processor.SkippedReturns}, ignored returns: {processor.IgnoredReturns}, resyncs: {processor.Resyncs}, unwound frames: {processor.UnwoundFrames}, trace clips: {processor.TraceClips}, aux losses: {processor.AuxLossesApplied}";
     }
 }
 
@@ -73,7 +73,7 @@ sealed class StackReconstructionProcessor(TextWriter log)
     public ulong TraceClips { get; private set; }
     public ulong AuxLossesApplied { get; private set; }
     public ulong Resyncs { get; private set; }
-    public ulong DroppedFrames { get; private set; }
+    public ulong UnwoundFrames { get; private set; }
     public ulong IgnoredReturns { get; private set; }
     public ulong IgnoredCalls { get; private set; }
 
@@ -333,15 +333,28 @@ sealed class StackReconstructionProcessor(TextWriter log)
 
         if (frameIndex != state.OpenFrames.Count - 1)
         {
-            var dropped = state.OpenFrames.Count - frameIndex - 1;
-            state.OpenFrames.RemoveRange(frameIndex + 1, dropped);
-            DroppedFrames += checked((ulong)dropped);
+            UnwindAbove(state, frameIndex, row);
             Resyncs++;
         }
 
         var frame = state.OpenFrames[frameIndex];
         state.OpenFrames.RemoveAt(frameIndex);
         WriteFrame(frame, checked((uint)frameIndex), row.Time, row.Id, row.Cpu, StackFrameBoundaryReason.Return);
+    }
+
+    /// <summary>
+    /// Closes the frames above <paramref name="index"/> that never returned by themselves, at the current row,
+    /// instead of discarding them: the calls happened, only their exit is inferred.
+    /// </summary>
+    void UnwindAbove(StackDomainState state, int index, TraceRow row)
+    {
+        for (var i = state.OpenFrames.Count - 1; i > index; i--)
+        {
+            WriteFrame(state.OpenFrames[i], checked((uint)i), row.Time, row.Id, row.Cpu, StackFrameBoundaryReason.Unwound);
+            UnwoundFrames++;
+        }
+
+        state.OpenFrames.RemoveRange(index + 1, state.OpenFrames.Count - index - 1);
     }
 
     void SynchronizeCaller(StackDomainState state, TraceRow row)
@@ -356,9 +369,7 @@ sealed class StackReconstructionProcessor(TextWriter log)
         {
             if (callerIndex != state.OpenFrames.Count - 1)
             {
-                var dropped = state.OpenFrames.Count - callerIndex - 1;
-                state.OpenFrames.RemoveRange(callerIndex + 1, dropped);
-                DroppedFrames += checked((ulong)dropped);
+                UnwindAbove(state, callerIndex, row);
                 Resyncs++;
             }
 
@@ -462,10 +473,8 @@ sealed class StackReconstructionProcessor(TextWriter log)
         if (endReason is not StackFrameBoundaryReason.Return
             and not StackFrameBoundaryReason.TraceEnd
             and not StackFrameBoundaryReason.AuxLoss
-            and not StackFrameBoundaryReason.EndOfInput)
-            return;
-
-        if (endReason == StackFrameBoundaryReason.EndOfInput && GetLocation(frame.LocationId).Symbol != "main")
+            and not StackFrameBoundaryReason.EndOfInput
+            and not StackFrameBoundaryReason.Unwound)
             return;
 
         _frames.Add(new StackFrameOutput(

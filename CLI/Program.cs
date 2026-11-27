@@ -147,9 +147,14 @@ internal class Program
         processInfo.Environment["OUTPUT_DIRECTORY"] = outputDir.FullName;
         try
         {
-            return ui
-                ? await RunPerfWithMonitor(processInfo)
-                : await RunPerfPlain(processInfo);
+            using var decodeErrors = new DecodeErrorWriter(outputDir.FullName);
+            var exitCode = ui
+                ? await RunPerfWithMonitor(processInfo, decodeErrors)
+                : await RunPerfPlain(processInfo, decodeErrors);
+            decodeErrors.Complete();
+            if (decodeErrors.Count > 0)
+                Console.Error.WriteLine($"Intel PT decode errors: {decodeErrors.Count:N0} (trace is missing after each one until the decoder resyncs; see {DecodeErrorWriter.FileName})");
+            return exitCode;
         }
         catch (Exception ex)
         {
@@ -157,7 +162,7 @@ internal class Program
             return 1;
         }
     }
-    private static async Task<int> RunPerfWithMonitor(ProcessStartInfo processInfo)
+    private static async Task<int> RunPerfWithMonitor(ProcessStartInfo processInfo, DecodeErrorWriter decodeErrors)
     {
         var viewModel = new PerfMonitorViewModel();
         using var metricsPipeServer = PerfMetricsPipeServer.Create(processInfo, viewModel);
@@ -237,7 +242,8 @@ internal class Program
         {
             if (!string.IsNullOrEmpty(e.Data))
             {
-                messageHandler.ProcessOutputMessage(e.Data);
+                if (!decodeErrors.TryAdd(e.Data))
+                    messageHandler.ProcessOutputMessage(e.Data);
             }
             else
             {
@@ -367,7 +373,7 @@ internal class Program
     /// <summary>
     /// Non-interactive runner (stdout redirected, CI, agents): no terminal UI, periodic one-line progress on stderr.
     /// </summary>
-    private static async Task<int> RunPerfPlain(ProcessStartInfo processInfo)
+    private static async Task<int> RunPerfPlain(ProcessStartInfo processInfo, DecodeErrorWriter decodeErrors)
     {
         var viewModel = new PerfMonitorViewModel();
         using var metricsPipeServer = PerfMetricsPipeServer.Create(processInfo, viewModel);
@@ -382,7 +388,7 @@ internal class Program
         var messageHandler = new MessageHandler(viewModel, commandProcessor);
         process.OutputDataReceived += (_, e) =>
         {
-            if (!string.IsNullOrEmpty(e.Data))
+            if (!string.IsNullOrEmpty(e.Data) && !decodeErrors.TryAdd(e.Data))
                 messageHandler.ProcessOutputMessage(e.Data);
         };
         process.ErrorDataReceived += (_, e) =>

@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Startup hook injected into traced .NET processes (DOTNET_STARTUP_HOOKS) by 'CLI record'.
+    Targets net8.0 so it loads into any .NET 8+ app; it must not depend on anything but the BCL.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>PerfConverter.CodeSnapshotHook</AssemblyName>
+    <RollForward>Major</RollForward>
+  </PropertyGroup>
+</Project>

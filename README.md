@@ -46,6 +46,8 @@ dotnet CLI.dll record [options] -- <command> [args...]
   --no-convert            only record + inject JIT code
   --no-stacks             skip call-stack reconstruction
   --no-dotnet             do not set the .NET jitdump environment
+  --disable-r2r           DOTNET_ReadyToRun=0 (all code JIT-compiled; only useful with --no-code-snapshot)
+  --no-code-snapshot      do not load the code snapshot startup hook (see below)
   --no-ui                 plain progress output (automatic when not on a terminal)
 ```
 
@@ -62,12 +64,20 @@ What `record` does for .NET (all verified on .NET 10, perf 6.12):
 
 | setting | why |
 |---|---|
-| `DOTNET_PerfMapEnabled=1` | the runtime writes a jitdump describing each JIT-compiled method |
+| `DOTNET_PerfMapEnabled=2` | the runtime writes a jitdump describing each JIT-compiled method (jitdump only: the text map is overhead) |
 | `DOTNET_PerfMapStubGranularity=2` | without it the jitdump is truncated and almost no method is injected |
 | `JITDUMP_USE_ARCH_TIMESTAMP=1` | TSC timestamps in the jitdump; perf refuses `-k` (clockid) with Intel PT |
 | `DOTNET_PerfMapJitDumpPath=<out>/jit` | keeps the jitdump and generated images with the trace instead of `/tmp` |
 | `DOTNET_EnableWriteXorExecute=0` | JIT code at a single address |
+| `DOTNET_STARTUP_HOOKS=…CodeSnapshotHook.dll` | at exit, snapshots the process's JIT/stub code (`jit/code-<pid>.snapshot`) |
+| jitdump repair (`CLI/JitDumpAugmenter.cs`) | adds code the runtime never logged or logged too short (interface dispatch stubs, …) and refreshes stubs patched after logging (GC write barrier) |
 | `perf inject --jit` | turns the jitdump into ELF images so Intel PT decoding can follow JIT code |
+
+Why the repair matters: Intel PT only records branch outcomes, and perf rebuilds the path by walking the
+code bytes. Wherever its bytes are missing or stale it reports a decode error and skips ahead, losing
+the calls in between. On a test program with interface calls, exceptions, async and locks, the raw
+jitdump gave thousands of decode errors and lost ~99.7% of the interface calls; with the repair, 5 errors
+and the measured call counts match the program (ReadyToRun kept on, as in production).
 
 ### `convert`: an existing recording
 
@@ -91,6 +101,7 @@ the full description and query recipes. In short:
 | `instructions` | `pid=<pid>/tid=<tid>/instructions.parquet` | instruction (only with `--instructions`) |
 | `locations` | `source_locations.parquet` | distinct code address → symbol, DSO, source line |
 | `aux_loss` | `aux_loss.parquet` | trace buffer overflow (data lost) |
+| `decode_errors` | `decode_errors.parquet` | Intel PT decoder error (data lost until resync) |
 
 ## How it works
 
@@ -138,6 +149,9 @@ curl -fL https://raw.githubusercontent.com/google/perfetto/$C/protos/perfetto/tr
 ## Limitations
 
 - Managed code has method names but no source lines: the .NET jitdump carries no debug info.
+- The code snapshot is taken when the process exits normally (`ProcessExit`); a killed or crashing process
+  is decoded with the unrepaired jitdump (more decode errors, see `decode_errors`). Code patched several
+  times during the run is decoded with its final bytes.
 - Without `--cycle-accurate`, timestamps have roughly 0.3 µs granularity.
 - .NET on-stack replacement (OSR) transitions go through runtime helpers; a few frames around them can get the wrong parent.
 - Whole-program traces are big: runtime startup dominates short programs, and long runs can overflow the AUX buffer (see `aux_loss`).

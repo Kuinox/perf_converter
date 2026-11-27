@@ -16,6 +16,8 @@
 		<ProjectReference Include="..\Temp.Schema\Temp.Schema.csproj" />
 		<ProjectReference Include="..\StackFixer\StackFixer.csproj" />
 		<ProjectReference Include="..\PerfCapture\PerfCapture.csproj" />
+		<!-- Loaded into traced .NET processes, not by the CLI itself: only copied next to CLI.dll. -->
+		<ProjectReference Include="..\CodeSnapshotHook\CodeSnapshotHook.csproj" ReferenceOutputAssembly="false" OutputItemType="Content" CopyToOutputDirectory="PreserveNewest" />
 	</ItemGroup>
 
 	<!-- Publish PerfConverter project before building CLI (Linux only) -->

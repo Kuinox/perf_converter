@@ -17,16 +17,17 @@ static class QueryKit
         var hasFrames = File.Exists(Path.Combine(outputDirectory, "stack_frames.parquet"));
         var hasLocations = File.Exists(Path.Combine(outputDirectory, "source_locations.parquet"));
         var hasAuxLoss = File.Exists(Path.Combine(outputDirectory, "aux_loss.parquet"));
+        var hasDecodeErrors = File.Exists(Path.Combine(outputDirectory, DecodeErrorWriter.FileName));
 
         File.WriteAllText(
             Path.Combine(outputDirectory, ViewsFileName),
-            BuildViews(hasBranches, hasInstructions, hasFrames, hasLocations, hasAuxLoss));
+            BuildViews(hasBranches, hasInstructions, hasFrames, hasLocations, hasAuxLoss, hasDecodeErrors));
         File.WriteAllText(
             Path.Combine(outputDirectory, ReadmeFileName),
             Readme.Replace("{SOURCE}", sourcePerfData, StringComparison.Ordinal));
     }
 
-    static string BuildViews(bool hasBranches, bool hasInstructions, bool hasFrames, bool hasLocations, bool hasAuxLoss)
+    static string BuildViews(bool hasBranches, bool hasInstructions, bool hasFrames, bool hasLocations, bool hasAuxLoss, bool hasDecodeErrors)
     {
         var sql = new System.Text.StringBuilder();
         sql.AppendLine("""
@@ -120,6 +121,12 @@ static class QueryKit
             var locationColumns = hasLocations
                 ? """
                     l.symbol, l.method, l.jit_tier, l.dso, l.is_jit, l.source_file, l.source_line,
+                    l.symbol_offset                      AS entry_offset,
+                    -- false: the frame starts mid-function (exception catch funclet, code resumed after a catch,
+                    -- or a caller rebuilt after a trace gap) or continues a call split by a trace pause.
+                    -- Count calls with is_entry.
+                    -- .NET OSR bodies ([...OSR] tier) are entered by the runtime mid-invocation, never by a call.
+                    coalesce(l.symbol_offset, 0) = 0 AND f.startReason = 0 AND coalesce(l.jit_tier, '') NOT LIKE '%OSR' AS is_entry,
                   """
                 : string.Empty;
             var locationJoin = hasLocations
@@ -144,8 +151,8 @@ static class QueryKit
                     f.locationId                         AS location_id,
                     f.startTrace                         AS start_seq,
                     f.endTrace                           AS end_seq,
-                    ['call','trace_resume','return','trace_end','aux_loss','end_of_input'][f.startReason + 1] AS start_reason,
-                    ['call','trace_resume','return','trace_end','aux_loss','end_of_input'][f.endReason + 1]   AS end_reason
+                    ['call','trace_resume','return','trace_end','aux_loss','end_of_input','unwound'][f.startReason + 1] AS start_reason,
+                    ['call','trace_resume','return','trace_end','aux_loss','end_of_input','unwound'][f.endReason + 1]   AS end_reason
                 FROM 'stack_frames.parquet' f
                 {locationJoin};
 
@@ -167,7 +174,8 @@ static class QueryKit
                     -- Per-function profile. inclusive_ns double counts recursion; self_ns does not.
                     CREATE OR REPLACE VIEW function_profile AS
                     SELECT method, any_value(dso) AS dso, bool_or(is_jit) AS is_jit,
-                           count(*)                 AS calls,
+                           count(*) FILTER (WHERE is_entry) AS calls,
+                           count(*)                 AS frames,
                            sum(self_ns)             AS self_ns,
                            sum(duration_ns)         AS inclusive_ns,
                            max(duration_ns)         AS max_call_ns,
@@ -180,6 +188,7 @@ static class QueryKit
                     SELECT p.method AS caller, c.method AS callee,
                            count(*) AS calls, sum(c.duration_ns) AS callee_inclusive_ns
                     FROM frames c JOIN frames p ON p.frame_id = c.parent_frame_id
+                    WHERE c.is_entry
                     GROUP BY ALL;
                     """);
             }
@@ -192,6 +201,18 @@ static class QueryKit
                 -- Moments where the Intel PT buffer overflowed and trace data was lost (stacks are cut there).
                 CREATE OR REPLACE VIEW aux_loss AS
                 SELECT id, time, pid, tid, cpu, flags FROM 'aux_loss.parquet';
+                """);
+        }
+
+        if (hasDecodeErrors)
+        {
+            sql.AppendLine("""
+
+                -- Intel PT decoder errors: from each one until the decoder resyncs (usually microseconds),
+                -- branches and calls on that thread are MISSING. code 5 = no code bytes known at ip,
+                -- code 6 = trace does not match the code bytes (code patched after it was logged).
+                CREATE OR REPLACE VIEW decode_errors AS
+                SELECT id, time, pid, tid, cpu, ip, code, message FROM 'decode_errors.parquet';
                 """);
         }
 
@@ -219,17 +240,22 @@ static class QueryKit
 
         | view | one row per | key columns |
         |---|---|---|
-        | `frames` | function invocation (call → return) on one thread | `frame_id`, `parent_frame_id`, `tid`, `depth`, `start_time`, `end_time`, `duration_ns`, `method`, `symbol`, `dso`, `is_jit`, `jit_tier`, `source_file`, `source_line`, `stack` (user/kernel), `start_reason`, `end_reason` |
+        | `frames` | function invocation (call → return) on one thread | `frame_id`, `parent_frame_id`, `tid`, `depth`, `start_time`, `end_time`, `duration_ns`, `method`, `symbol`, `dso`, `is_jit`, `jit_tier`, `source_file`, `source_line`, `stack` (user/kernel), `start_reason`, `end_reason`, `is_entry` |
         | `frame_times` | same as `frames` | + `self_ns` (time not spent in direct callees) |
-        | `function_profile` | function (`method`) | `calls`, `self_ns`, `inclusive_ns` (double counts recursion), `max_call_ns`, `jit_tiers` |
+        | `function_profile` | function (`method`) | `calls` (entries), `frames`, `self_ns`, `inclusive_ns` (double counts recursion), `max_call_ns`, `jit_tiers` |
         | `call_edges` | caller → callee pair | `calls`, `callee_inclusive_ns` |
         | `branches` | taken branch (call, return, jump, …) | `tid`, `seq` (order within the thread), `time`, `is_call`, `is_return`, `from_symbol`, `to_symbol`, `from_ip`, `to_ip`, `from_location_id`, `to_location_id` |
         | `instructions` | executed instruction (only if converted with `--instructions`) | `tid`, `seq`, `time`, `ip`, `symbol` |
         | `locations` | distinct code address | `location_id`, `symbol`, `method`, `jit_tier`, `dso`, `is_jit`, `source_file`, `source_line` |
         | `aux_loss` | trace-buffer overflow | `time`, `tid`, `cpu` — trace data is missing around these times |
+        | `decode_errors` | Intel PT decoder error | `time`, `tid`, `ip`, `code`, `message` — trace is missing after each until the decoder resyncs |
 
         Notes:
         - **Time** is the perf clock in nanoseconds (TSC-derived), shared by all tables. Subtract `min(start_time)` for relative times.
+        - **Time resolution**: unless recorded with `--cycle-accurate`, Intel PT only emits a timestamp every few
+          hundred nanoseconds, so every branch between two timing packets gets the same `time`: most short calls
+          have `duration_ns = 0` and durations are quantised. Use counts and `seq` order for short calls; trust
+          `duration_ns` for calls longer than a few microseconds.
         - **.NET methods** come from the runtime's jitdump: `symbol` looks like `int64 [App] Program::Leaf(int32)[OptimizedTier1]`.
           `method` strips the tier suffix so tiers of the same method aggregate; `jit_tier` keeps it
           (`QuickJitted`, `OptimizedTier1`, `Optimized`, `OSR`, …). Runtime stubs look like `stub <name>`.
@@ -237,6 +263,9 @@ static class QueryKit
         - **Stacks** are rebuilt from call/return branches. A stack is cut (`end_reason`/`start_reason` =
           `trace_end`/`trace_resume`/`aux_loss`) where tracing paused or data was lost, so a long call may appear as
           several frames. Frames still open when the trace ended get `end_reason = 'end_of_input'`.
+          `end_reason = 'unwound'`: the function never returned by itself (tail jump, exception unwinding,
+          longjmp, runtime stub); it is closed when a return from one of its callers is seen, so its
+          `duration_ns` is an upper bound.
         - `method` is never empty: `[kernel]` frames are time spent in syscalls/interrupts when only user space
           was traced (the default); `libfoo.so+0x1234` is native code without a symbol.
         - `stack = 'kernel'` frames exist only if recorded with `--kernel`.
@@ -245,12 +274,45 @@ static class QueryKit
         - Startup (loader, `hostfxr`, runtime init) is usually a large part of a .NET trace; filter on
           `is_jit` or a `method` pattern to focus on managed code.
 
+        ## Data quality: check this first
+
+        Intel PT records only branch outcomes; perf rebuilds the path by walking the code bytes. Where it does
+        not have the exact bytes that ran, it reports a **decode error** and skips ahead to the next sync point:
+        calls in that window are **missing** (counts too low, durations of enclosing frames still right).
+
+        ```sql
+        SELECT code, message, count(*) FROM decode_errors GROUP BY ALL ORDER BY 3 DESC;
+        SELECT count(*) FROM aux_loss;            -- buffer overflows (bigger --aux-buffer-mb helps)
+        -- Was a given function's region affected? errors on the same thread during its calls:
+        SELECT f.method, count(DISTINCT f.frame_id) calls, count(e.id) errors_inside
+        FROM frames f LEFT JOIN decode_errors e ON e.tid = f.tid AND e.time BETWEEN f.start_time AND f.end_time
+        WHERE f.method LIKE '%MyType::MyMethod%' GROUP BY ALL;
+        ```
+
+        For .NET, `record` repairs the runtime's jitdump before decoding with a snapshot of the process's JIT/stub
+        code taken at exit (stubs logged shorter than their code, e.g. interface dispatch, and stubs patched after
+        being logged, e.g. the GC write barrier). Expect only a handful of decode errors for a .NET program;
+        thousands mean the repair did not happen (process killed before exit, `--no-code-snapshot`, or a
+        recording converted with `convert` that was not made with `record`).
+
+        **Counting calls**: a frame is one stretch of a function on the stack. Use `is_entry` (the frame starts at
+        the function's first instruction) to count calls: frames with `is_entry = false` are exception catch
+        funclets, code resumed after a catch, callers rebuilt after a trace gap, or the continuation of a call
+        split by a trace pause (`start_reason = 'trace_resume'`), or a .NET OSR body (`jit_tier` ending in `OSR`:
+        the runtime switches a running loop to optimized code mid-call). `function_profile.calls` and
+        `call_edges` already count entries only.
+        Methods entered by a jump (interface dispatch stub → implementation, tail calls) appear as frames too:
+        the reconstruction treats a jump to a function entry from another function as a call.
+
         ## Recipes
 
         ```sql
         -- Hottest functions by self time (managed only)
         SELECT method, calls, self_ns / 1e6 AS self_ms, inclusive_ns / 1e6 AS incl_ms
         FROM function_profile WHERE is_jit ORDER BY self_ns DESC LIMIT 20;
+
+        -- How many times was a method called (entries, not funclets/resumes)
+        SELECT count(*) FROM frames WHERE method LIKE '%Program::Leaf%' AND is_entry;
 
         -- Who calls a method, and how often
         SELECT caller, calls, callee_inclusive_ns / 1e6 AS ms

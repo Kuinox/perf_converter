@@ -45,6 +45,14 @@ static class RecordCommand
         var noDotnet = new Option<bool>(
             "--no-dotnet",
             "Do not set the .NET perf-map/jitdump environment variables");
+        var disableR2r = new Option<bool>(
+            "--disable-r2r",
+            "Run all managed code through the JIT (DOTNET_ReadyToRun=0). Only useful with --no-code-snapshot: " +
+            "ReadyToRun helper stubs are logged too short by the runtime, which the code snapshot repairs");
+        var noCodeSnapshot = new Option<bool>(
+            "--no-code-snapshot",
+            "Do not load the startup hook that snapshots JIT/stub code at exit to repair the jitdump " +
+            "(without it, Intel PT loses the trace after interface dispatch stubs and the GC write barrier)");
         var targetCommand = new Argument<string[]>(
             "command",
             "Command to trace, after '--'")
@@ -59,6 +67,8 @@ static class RecordCommand
         command.AddOption(auxBuffer);
         command.AddOption(noConvert);
         command.AddOption(noDotnet);
+        command.AddOption(disableR2r);
+        command.AddOption(noCodeSnapshot);
         convertOptions.AddTo(command);
         command.AddArgument(targetCommand);
 
@@ -74,7 +84,9 @@ static class RecordCommand
                 result.GetValueForOption(cycleAccurate),
                 result.GetValueForOption(auxBuffer),
                 result.GetValueForOption(noConvert),
-                !result.GetValueForOption(noDotnet));
+                !result.GetValueForOption(noDotnet),
+                result.GetValueForOption(disableR2r),
+                !result.GetValueForOption(noCodeSnapshot));
 
             var convertSettings = convertOptions.Read(context, new DirectoryInfo(Path.Combine(outputDirectory.FullName, "parquet")));
             context.ExitCode = await RunAsync(settings, convertSettings);
@@ -90,7 +102,9 @@ static class RecordCommand
         bool CycleAccurate,
         int AuxBufferMb,
         bool NoConvert,
-        bool DotNet);
+        bool DotNet,
+        bool DisableReadyToRun,
+        bool CodeSnapshot);
 
     static async Task<int> RunAsync(RecordSettings settings, ConvertSettings convertSettings)
     {
@@ -106,7 +120,14 @@ static class RecordCommand
         var injectedPerfData = Path.Combine(output, "perf.jit.data");
 
         var environment = settings.DotNet
-            ? new DotNetPerfMapOptions { JitDumpDirectory = jitDirectory }.ToEnvironment()
+            ? new DotNetPerfMapOptions
+            {
+                JitDumpOnly = true,
+                JitDumpDirectory = jitDirectory,
+                DisableReadyToRun = settings.DisableReadyToRun,
+                StartupHook = settings.CodeSnapshot ? FindCodeSnapshotHook() : null,
+                CodeSnapshotPath = settings.CodeSnapshot ? JitDumpAugmenter.SnapshotPathPattern(jitDirectory) : null
+            }.ToEnvironment()
             : new Dictionary<string, string?>();
 
         var spec = new CommandCaptureSpec
@@ -171,6 +192,13 @@ static class RecordCommand
         var hasJitDump = settings.DotNet && Directory.EnumerateFiles(jitDirectory, "jit-*.dump").Any();
         if (hasJitDump)
         {
+            foreach (var (jitDump, augmentation) in JitDumpAugmenter.AugmentDirectory(jitDirectory))
+            {
+                Console.Error.WriteLine(
+                    $"Repaired {Path.GetFileName(jitDump)} from the exit code snapshot: {augmentation.RecordsAdded:N0} unlogged code ranges " +
+                    $"({augmentation.BytesAdded:N0} bytes) added, {augmentation.StubsRefreshed:N0} patched stubs refreshed.");
+            }
+
             Console.Error.WriteLine("Injecting .NET JIT code (perf inject --jit)...");
             var injectExitCode = await RunInheritingConsoleAsync(new PerfCommandPlan
             {
@@ -200,6 +228,16 @@ static class RecordCommand
         }
 
         return await Program.ConvertAsync(inputForConversion, convertSettings);
+    }
+
+    static string? FindCodeSnapshotHook()
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, "PerfConverter.CodeSnapshotHook.dll");
+        if (File.Exists(path))
+            return path;
+
+        Console.Error.WriteLine($"warning: {path} not found; recording without the code snapshot hook.");
+        return null;
     }
 
     static async Task<int> RunInheritingConsoleAsync(PerfCommandPlan command)
