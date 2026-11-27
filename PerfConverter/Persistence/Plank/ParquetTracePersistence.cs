@@ -85,7 +85,6 @@ public sealed class ParquetTracePersistence(TraceSampleRowSchema.PipelineWriter 
             row.AddressComm = address.Comm.IsEmpty ? null : address.Comm;
         }
 
-        writer.Next();
     }
 
     public void Dispose()

@@ -13,45 +13,52 @@ internal class Program
     [DllImport("libc", SetLastError = true)]
     static extern int kill(int pid, int sig);
 
+    internal const string DefaultPerfScriptArgs = "-f --itrace=be --no-inline";
+
     static async Task<int> Main(string[] args)
     {
         try
         {
+            var rootCommand = new RootCommand(
+                "PerfConverter - record Intel PT traces (with .NET JIT symbols) and convert them to Parquet for SQL analysis.\n" +
+                "  record  -- <command...>   trace a command, then convert it (see 'record --help')\n" +
+                "  convert <perf.data>       convert an existing recording\n" +
+                "  <perf.data>               same as 'convert'");
 
-            var rootCommand = new RootCommand("PerfConverter CLI - Helper tool for running perf with PerfConverter DLFilter");
-
-            var inputFileArgument = new Argument<string>(
-                name: "input-file",
-                description: "Path to the perf data file or directory");
-
-            var perfArgsOption = new Option<string>(
-                ["--perf-args", "-p"],
-                getDefaultValue: () => "-f --itrace=bei0ns --no-inline",
-                "Additional arguments to pass to perf script");
-
-            var outputOption = new Option<DirectoryInfo>(
-                ["--output", "-o"],
-                getDefaultValue: () => new DirectoryInfo("parquet_output"),
-                "Output directory for Parquet files");
-
-            var dryRunOption = new Option<bool>(
-                ["--dry-run", "-n"],
-                "Show the command that would be executed without running it");
-
-            rootCommand.AddArgument(inputFileArgument);
-            rootCommand.AddOption(perfArgsOption);
-            rootCommand.AddOption(outputOption);
-            rootCommand.AddOption(dryRunOption);
-
+            // Legacy form 'CLI <perf.data>'; hidden so it does not clutter the subcommands' usage.
+            var legacyInput = new Argument<string?>("input-file", () => null, "Path to the perf data file or directory (same as 'convert').")
+            {
+                IsHidden = true
+            };
+            var legacyOptions = ConvertOptions.Create();
+            rootCommand.AddArgument(legacyInput);
+            legacyOptions.AddTo(rootCommand);
             rootCommand.SetHandler(async context =>
             {
-                var inputFile = context.ParseResult.GetValueForArgument(inputFileArgument)!;
-                var perfArgs = context.ParseResult.GetValueForOption(perfArgsOption)!;
-                var outputDir = context.ParseResult.GetValueForOption(outputOption)!;
-                var dryRun = context.ParseResult.GetValueForOption(dryRunOption);
+                var input = context.ParseResult.GetValueForArgument(legacyInput);
+                if (input is null)
+                {
+                    context.Console.Error.Write("Missing input file. Use 'record -- <command>' or 'convert <perf.data>'. See --help.\n");
+                    context.ExitCode = 1;
+                    return;
+                }
 
-                await RunPerfCommand(inputFile, outputDir, dryRun, perfArgs);
+                context.ExitCode = await ConvertAsync(input, legacyOptions.Read(context));
             });
+
+            var convertCommand = new Command("convert", "Convert a perf.data recording (Intel PT) to Parquet, then reconstruct call stacks.");
+            var convertInput = new Argument<string>("input-file", "Path to the perf data file or directory.");
+            var convertOptions = ConvertOptions.Create();
+            convertCommand.AddArgument(convertInput);
+            convertOptions.AddTo(convertCommand);
+            convertCommand.SetHandler(async context =>
+            {
+                context.ExitCode = await ConvertAsync(
+                    context.ParseResult.GetValueForArgument(convertInput),
+                    convertOptions.Read(context));
+            });
+            rootCommand.AddCommand(convertCommand);
+            rootCommand.AddCommand(RecordCommand.Create());
 
             return await rootCommand.InvokeAsync(args);
         }
@@ -62,7 +69,34 @@ internal class Program
         }
     }
 
-    private static async Task<int> RunPerfCommand(string inputPath, DirectoryInfo outputDir, bool dryRun, string perfArgs)
+    internal static async Task<int> ConvertAsync(string inputPath, ConvertSettings settings)
+    {
+        var exitCode = await RunPerfCommand(inputPath, settings.Output, settings.DryRun, settings.PerfArgs, settings.Ui);
+        if (exitCode != 0 || settings.DryRun)
+            return exitCode;
+
+        if (settings.ReconstructStacks)
+        {
+            Console.Error.WriteLine("Reconstructing call stacks...");
+            try
+            {
+                var summary = StackFixer.StackFrameReconstruction.Run(settings.Output.FullName, log: TextWriter.Null);
+                Console.Error.WriteLine(summary);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"Stack reconstruction failed: {ex.Message}");
+                return 1;
+            }
+        }
+
+        QueryKit.Write(settings.Output.FullName, Path.GetFullPath(inputPath));
+        Console.Error.WriteLine($"Parquet output: {settings.Output.FullName}");
+        Console.Error.WriteLine($"Query it:      cd {settings.Output.FullName} && duckdb -init {QueryKit.ViewsFileName}   (schema: {QueryKit.ReadmeFileName})");
+        return 0;
+    }
+
+    private static async Task<int> RunPerfCommand(string inputPath, DirectoryInfo outputDir, bool dryRun, string perfArgs, bool ui)
     {
         var fullInputPath = Path.GetFullPath(inputPath);
         var inputExists = File.Exists(fullInputPath) || Directory.Exists(fullInputPath);
@@ -113,7 +147,9 @@ internal class Program
         processInfo.Environment["OUTPUT_DIRECTORY"] = outputDir.FullName;
         try
         {
-            return await RunPerfWithMonitor(processInfo);
+            return ui
+                ? await RunPerfWithMonitor(processInfo)
+                : await RunPerfPlain(processInfo);
         }
         catch (Exception ex)
         {
@@ -326,6 +362,61 @@ internal class Program
         }
 
         return exitCode;
+    }
+
+    /// <summary>
+    /// Non-interactive runner (stdout redirected, CI, agents): no terminal UI, periodic one-line progress on stderr.
+    /// </summary>
+    private static async Task<int> RunPerfPlain(ProcessStartInfo processInfo)
+    {
+        var viewModel = new PerfMonitorViewModel();
+        using var metricsPipeServer = PerfMetricsPipeServer.Create(processInfo, viewModel);
+        using var process = Process.Start(processInfo);
+        if (process == null)
+        {
+            Console.Error.WriteLine("Failed to start perf process.");
+            return 1;
+        }
+
+        var commandProcessor = new CommandProcessor(viewModel);
+        var messageHandler = new MessageHandler(viewModel, commandProcessor);
+        process.OutputDataReceived += (_, e) =>
+        {
+            if (!string.IsNullOrEmpty(e.Data))
+                messageHandler.ProcessOutputMessage(e.Data);
+        };
+        process.ErrorDataReceived += (_, e) =>
+        {
+            if (!string.IsNullOrEmpty(e.Data))
+                messageHandler.ProcessErrorMessage(e.Data);
+        };
+
+        ConsoleCancelEventHandler cancelHandler = (_, e) =>
+        {
+            e.Cancel = true;
+            if (!TryRequestGracefulShutdown(process))
+                process.Kill(true);
+        };
+        Console.CancelKeyPress += cancelHandler;
+
+        process.BeginOutputReadLine();
+        process.BeginErrorReadLine();
+
+        var chrono = Stopwatch.StartNew();
+        while (!process.WaitForExit(TimeSpan.FromSeconds(15)))
+            Console.Error.WriteLine($"[{chrono.Elapsed:hh\\:mm\\:ss}] converting: {viewModel.EventCount:N0} events");
+
+        process.WaitForExit();
+        Console.CancelKeyPress -= cancelHandler;
+        Console.Error.WriteLine($"[{chrono.Elapsed:hh\\:mm\\:ss}] perf script exited with {process.ExitCode} ({viewModel.EventCount:N0} events)");
+
+        if (process.ExitCode != 0)
+        {
+            foreach (var line in viewModel.RawErrorLines)
+                Console.Error.WriteLine(line);
+        }
+
+        return process.ExitCode;
     }
 
     static PerfDiagnosticsListener? TryStartDiagnosticsListener(int processId, PerfMonitorViewModel viewModel)

@@ -27,7 +27,7 @@ public sealed class PerfCapturePlanBuilderTests
         var injectCommand = PerfCommandLineFormatter.Format(plan.PostProcessingCommands.Single());
 
         Assert.That(recordCommand, Does.Not.Contain("sudo"));
-        Assert.That(recordCommand, Does.Contain("env DOTNET_PerfMapEnabled=1 DOTNET_PerfMapStubGranularity=2 DOTNET_EnableWriteXorExecute=0 perf record"));
+        Assert.That(recordCommand, Does.Contain("env DOTNET_PerfMapEnabled=1 DOTNET_PerfMapStubGranularity=2 DOTNET_EnableWriteXorExecute=0 JITDUMP_USE_ARCH_TIMESTAMP=1 perf record"));
         Assert.That(recordCommand, Does.Contain("--kcore"));
         Assert.That(recordCommand, Does.Contain("-m 128M,512M"));
         Assert.That(recordCommand, Does.Contain("-e intel_pt/cyc=1,cyc_thresh=4,mtc=1,psb_period=2/"));
@@ -107,7 +107,7 @@ public sealed class PerfCapturePlanBuilderTests
             Target = new CommandTarget("/bin/true", [])
         });
 
-        Assert.That(plan.RecordCommand.Arguments, Does.Contain("--force"));
+        Assert.That(plan.RecordCommand.Arguments, Does.Not.Contain("--force"), "perf record has no --force option");
         Assert.That(plan.RecordCommand.Arguments, Does.Contain("--snapshot=4M"));
         Assert.That(plan.RecordCommand.Arguments, Does.Contain("-m"));
         Assert.That(plan.RecordCommand.Arguments, Does.Contain("8,16M"));

@@ -12,7 +12,6 @@ public sealed class ParquetStackRangePersistence(StackRangeRowSchema.PipelineWri
         var row = writer.GetRow();
         row.StartTrace = entry.StartTrace;
         row.EndTrace = entry.EndTrace;
-        writer.Next();
     }
 
     public void Dispose()

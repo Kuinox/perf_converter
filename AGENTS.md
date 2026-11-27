@@ -1,150 +1,70 @@
 # AGENTS.md
 
-This file provides guidance to Codex (Codex.ai/code) when working with code in this repository.
+Guidance for coding agents working on this repository. User-facing docs: [README.md](README.md).
 
-## Project Overview
+## What this is
 
-PerfConverter is a .NET-based tool for converting Linux perf data into Parquet format for analysis. The project consists of several components:
+PerfConverter records programs with Intel PT (including .NET JIT code) and converts the trace to Parquet
+so it can be analysed with SQL. Pipeline: `perf record -e intel_pt//u` → `perf inject --jit` →
+`perf script --dlfilter PerfConverter.so` (C# NativeAOT dlfilter writing Parquet) → stack reconstruction
+(`StackFixer`) → query kit (`views.sql` + `README.md` next to the data).
 
-1. **PerfConverter**: Core library that processes Linux perf event data through a DLFilter, extracting trace samples, addresses, symbols, and other information. Compiled as a shared library (.so) for use with the Linux perf tool.
+If you were given a trace to *analyse* (a directory with `views.sql`), read the `README.md` in that
+directory instead; you do not need this code base.
 
-2. **CLI**: Command-line wrapper tool that simplifies running perf with the PerfConverter DLFilter. Handles auxiliary data extraction and orchestrates the perf script execution.
+## Projects
 
-3. **Temp.Schema**: Schema definitions and persistence layer for storing processed data in Parquet format.
+| project | role |
+|---|---|
+| `CLI` | entry point: `record -- <cmd>`, `convert <perf.data>` (legacy: `CLI <perf.data>`). `RecordCommand.cs`, `ConvertOptions.cs`, `QueryKit.cs` (generated views/README). |
+| `PerfConverter` | the dlfilter, NativeAOT shared library loaded by `perf script`. `Program.cs` exports `start`/`filter_event_early`/`stop`; `TraceProcessingPipeline` resolves locations on worker threads and commits in order; `Persistence/Plank/*` writes Parquet. |
+| `native/exports.c` | C shim exporting `perf_dlfilter_fns` (NativeAOT cannot export data symbols). |
+| `Temp.Schema` | Parquet schemas (`Schema/*RowSchema.cs`, Plank source-generated) and perf structs. |
+| `StackFixer` | `StackFrameReconstruction.Run`: rebuilds call stacks from branches → `stack_frames.parquet` (with `parentFrameId`). Also a standalone exe. |
+| `PerfCapture` | builds and runs `perf record`/`perf inject` command lines (`PerfCapturePlanBuilder`, `DotNetPerfMapOptions`). |
+| `PerfToPerfetto` | stack frames → Perfetto trace. |
+| `Plank` (submodule) | Parquet reader/writer. |
+| `*.Tests`, `PerfConverter.E2E.Tests` | unit tests; E2E records real programs with Intel PT (C targets + `Targets/dotnet`). |
 
-4. **PostProcess**: Utility for post-processing the converted data (appears to be in early development).
+## Building and testing
 
-5. **native**: Contains C code that interfaces with Linux perf via exported functions.
-
-6. **HelloWorld**: Simple test/demo project.
-
-## Build Commands
-
-### Build the entire solution
-
-```bash
-dotnet build PerfConverter.sln
-```
-
-### Build individual projects
-
-```bash
-# Build the core library
-dotnet build PerfConverter/PerfConverter.csproj
-
-# Build the CLI tool
-dotnet build CLI/CLI.csproj
-
-# Build the schema library
-dotnet build Temp.Schema/Temp.Schema.csproj
-
-# Build the post processor
-dotnet build PostProcess/PostProcess.csproj
-```
-
-### Publish with AOT (Ahead-of-Time) compilation
-
-The PerfConverter project is configured for AOT compilation and targets Linux x64. The CLI project automatically handles building and copying the PerfConverter.so file:
+Linux x64 only (perf dlfilter, NativeAOT, `gcc` for `native/exports.c`), .NET 10.
 
 ```bash
-# Publish the core library as a shared library
-dotnet publish PerfConverter/PerfConverter.csproj -c Release
-
-# Publish the CLI tool (includes PerfConverter.so)
-dotnet publish CLI/CLI.csproj -c Release
+git submodule update --init --recursive Plank
+dotnet build PerfConverter.sln -c Release
+dotnet publish CLI/CLI.csproj -c Release -r linux-x64 --self-contained false /p:UseAppHost=false   # also publishes PerfConverter.so
+dotnet test Temp.Schema.Tests/Temp.Schema.Tests.csproj
+dotnet test PerfCapture.Tests/PerfCapture.Tests.csproj
+# E2E: also publish StackFixer and PerfToPerfetto the same way, then
+dotnet test PerfConverter.E2E.Tests/PerfConverter.E2E.Tests.csproj --filter TestCategory=E2E
 ```
 
-## Running the Tools
+`Perfetto.Protos` needs one file from the Perfetto submodule; see README "Perfetto" (avoid cloning the whole thing).
 
-### CLI Tool (Recommended)
+E2E and PerfCapture integration tests need an Intel PT machine; they `Assert.Ignore` otherwise. As non-root,
+Intel PT AUX buffers hit the locked-memory limit ("Permission error mapping pages"): run with a raised
+`ulimit -l` or as root.
 
-The CLI tool provides a convenient wrapper for running perf with the PerfConverter DLFilter:
+## Things that are easy to get wrong
 
-```bash
-dotnet run --project CLI/CLI.csproj -- <input-file> [options]
-```
+- **Plank API**: writers commit a row on the next `GetRow()`/`Complete()` (there is no `Next()`); read with the
+  generated `XxxRowSchema.CreateRowReader(stream[, projection])`, which binds columns by name. Binary/string
+  properties read as `RowReaderBinaryValue` (`IsNull`, `Value` span, valid until the reader advances).
+  Text columns are `LogicalType = LogicalTypeKind.String` so query engines see strings, not BLOBs.
+- **Changing a schema** changes the files every reader expects: update `StackFixer`, `PerfToPerfetto`, the E2E
+  readers and `CLI/QueryKit.cs` (views + generated README) together.
+- **.NET + Intel PT** needs `JITDUMP_USE_ARCH_TIMESTAMP=1` (perf rejects `-k` with intel_pt) and
+  `DOTNET_PerfMapStubGranularity=2` (otherwise the jitdump is truncated). See `PerfCapture/DotNetPerfMapOptions.cs`.
+- `perf inject --jit` creates one `jitted-<pid>-<n>.so` per method (thousands). Never start a per-DSO external
+  process for them (`IsPerfJitImage` in `ParquetSourceLocationPersistence`); it exhausted memory before.
+- `perf record` has no `--force`; `OverwriteOutput` deletes the old output in the runner instead.
+- The default `--itrace=be` emits branches only; instruction rows (`i0ns`) are ~10x larger and unused by the
+  stack reconstruction, so they are opt-in (`--instructions`).
 
-Options:
-- `--perf-args, -p`: Additional arguments to pass to perf script (default: "-f --itrace=bei0ns")
-- `--output, -o`: Output directory for Parquet files (default: "parquet_output")
-- `--dry-run, -n`: Show the command that would be executed without running it
+## Environment variables (dlfilter)
 
-Example:
-```bash
-dotnet run --project CLI/CLI.csproj -- /path/to/perf.data --output ./output --perf-args "-f --itrace=bei0ns"
-```
-
-### Direct perf Usage
-
-You can also run perf directly with the PerfConverter DLFilter:
-
-```bash
-perf script -f --itrace=bei0ns -i /path/to/perf.data --dlfilter /path/to/PerfConverter.so
-```
-
-### Environment Variables
-
-The following environment variables control PerfConverter's behavior:
-
-- `MAX_TRACES_TO_PROCESS`: Maximum number of traces to process before exiting
-- `OUTPUT_DIRECTORY`: Directory where output files will be written (default: "parquet_output")
-- `ENABLE_PROGRESS_SIGNALS`: When set to `true`, enables verbose progress and file activity signals (PROGRESS, FILE_STATUS, FILE_ACTIVITY). Default is `false` to avoid console spam when running manually
-
-## Architecture
-
-### Data Flow
-
-1. **CLI Tool**: The CLI project orchestrates the entire workflow by:
-   - Extracting auxiliary data loss events from perf data files using `AuxDataExtractor`
-   - Setting up environment variables for output directory and aux data
-   - Executing the perf script command with the PerfConverter DLFilter
-   
-2. **DLFilter Processing**: Linux perf data is processed through the native DLFilter interface:
-   - The native code in `exports.c` defines structures and functions for the perf DL filter
-   - The C# code in `PerfConverter.PerfStructs` defines corresponding structures
-   - The `PerfDlFilter` class (Program.cs) serves as the main entry point with `[UnmanagedCallersOnly]` exports
-
-3. **Data Processing**: The `TraceProcessor` handles different types of perf events and distributes them to appropriate processors
-
-4. **Persistence**: Perf data is streamed directly into Parquet persistence implementations
-
-### Native Code Integration
-
-The project uses a combination of C# and native C code to interface with Linux perf:
-
-1. The native code in `exports.c` defines structures and functions for the perf DL filter
-2. The C# code in `PerfConverter.PerfStructs` defines corresponding structures (`PerfDlfilterFns`, `PerfDlFilterSample`, etc.)
-3. The `[UnmanagedCallersOnly]` attribute is used to export functions that can be called from native code
-4. The PerfConverter project compiles to a shared library (.so) that acts as a perf DLFilter plugin
-
-### Key Components
-
-- **PerfDlFilter** (PerfConverter/Program.cs): Main entry point for processing perf events, handles initialization and event processing
-- **TraceProcessor** (PerfConverter/TraceProcessor.cs): Processes trace samples and coordinates with persistence layer
-- **CLI** (CLI/Program.cs): Command-line interface that orchestrates perf execution and handles auxiliary data extraction
-- **AuxDataExtractor** (CLI/AuxDataExtractor.cs): Extracts auxiliary data loss events from perf data files
-- **Persistence Layer** (Temp.Schema/Persistence/): Handles batching and writing data to Parquet files
-- **Schema Definitions** (Temp.Schema/): Defines data structures for trace entries, stack ranges, and Parquet schemas
-
-## Development Environment
-
-### Platform Requirements
-
-- **Target Platform**: Linux x64 (WSL2 is supported for development)
-- **.NET Version**: .NET 9.0
-- **Native Dependencies**: Linux perf tool must be available in PATH
-- **AOT Compilation**: Projects are configured for Ahead-of-Time compilation for performance
-
-### Project Dependencies
-
-The solution uses several key dependencies:
-- **ParquetDotNet**: For Parquet file format support
-- **System.CommandLine**: For CLI argument parsing
-- **Microsoft.LinuxTracepoints.Decode**: For Linux tracepoint decoding
-- **System.Text.Json**: For JSON serialization (auxiliary data handling)
-
-### Build System Notes
-
-- The CLI project has custom MSBuild targets that automatically build and copy the PerfConverter.so file
-- AOT compilation is configured in the PerfConverter project to produce a native shared library
-- The build process is Linux-specific due to the native perf integration
+- `OUTPUT_DIRECTORY`: Parquet output directory (set by the CLI).
+- `PERFCONVERTER_TRACE_PIPELINE_CAPACITY`, `PERFCONVERTER_SYMBOL_RESOLUTION_WORKERS`: pipeline sizing.
+- `PERFCONVERTER_LLVM_SYMBOLIZER` / `LLVM_SYMBOLIZER`, `PERFCONVERTER_NM`: tool overrides;
+  `PERFCONVERTER_SYMBOLIZER_PROCESSES_PER_DSO`: symbolizer pool size per DSO.

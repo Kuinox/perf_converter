@@ -21,6 +21,9 @@ public sealed class PerfCaptureRunner
         ThrowIfRunAsyncCannotComplete(spec);
 
         var plan = PerfCapturePlanBuilder.Build(spec);
+        if (spec.OverwriteOutput)
+            DeleteOutput(spec.OutputPath.Value);
+
         var recordResult = await _commandRunner.RunAsync(plan.RecordCommand, cancellationToken).ConfigureAwait(false);
         var postProcessingResults = new List<PerfCommandResult>();
 
@@ -41,6 +44,14 @@ public sealed class PerfCaptureRunner
             RecordResult = recordResult,
             PostProcessingResults = postProcessingResults
         };
+    }
+
+    internal static void DeleteOutput(string path)
+    {
+        if (File.Exists(path))
+            File.Delete(path);
+        else if (Directory.Exists(path))
+            Directory.Delete(path, recursive: true);
     }
 
     static void ThrowIfRunAsyncCannotComplete(PerfCaptureSpec spec)

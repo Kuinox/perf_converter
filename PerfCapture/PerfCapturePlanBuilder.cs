@@ -41,8 +41,8 @@ public static class PerfCapturePlanBuilder
         arguments.Add("-o");
         arguments.Add(spec.OutputPath.Value);
 
-        if (spec.OverwriteOutput)
-            arguments.Add("--force");
+        // perf record has no --force: it renames an existing output to <name>.old.
+        // OverwriteOutput is honoured by the runner, which deletes the old output first.
 
         foreach (var eventSpec in new[] { spec.Event }.Concat(spec.AdditionalEvents))
         {

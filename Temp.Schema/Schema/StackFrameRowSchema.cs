@@ -43,4 +43,8 @@ public sealed partial class StackFrameRowSchema
 
     [ParquetColumn("kind", Encodings = [EncodingKind.RleDictionary])]
     public byte Kind { get; set; }
+
+    /// <summary>Frame id of the caller (the enclosing frame one level up), 0 for a root frame.</summary>
+    [ParquetColumn("parentFrameId", Encodings = [EncodingKind.DeltaBinaryPacked])]
+    public ulong ParentFrameId { get; set; }
 }

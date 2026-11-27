@@ -411,30 +411,11 @@ public sealed class Processor : IDisposable
         return Encoding.UTF8.GetString(bytes);
     }
 
-    static T[] ReadColumn<T>(RowGroupReader rowGroup, Column column)
-    {
-        var values = new List<T>();
-        foreach (var page in rowGroup.Column<T>(column).Pages)
-        {
-            var span = page.Values.Span;
-            for (var i = 0; i < span.Length; i++)
-                values.Add(span[i]);
-        }
+    static string? BytesToString(Plank.RowApi.RowReaderBinaryValue value)
+        => value.IsNull || value.Value.IsEmpty ? null : Encoding.UTF8.GetString(value.Value);
 
-        return [.. values];
-    }
-
-    static void ValidateRowGroupLengths(string path, int expected, params Array[] values)
-    {
-        foreach (var value in values)
-            ValidateLength(path, expected, value.Length);
-    }
-
-    static void ValidateLength(string path, int expected, int actual)
-    {
-        if (actual != expected)
-            throw new InvalidDataException($"Parquet column length mismatch in '{path}'. Expected {expected}, got {actual}.");
-    }
+    static byte[]? ToArray(Plank.RowApi.RowReaderBinaryValue value)
+        => value.IsNull ? null : value.Value.ToArray();
 
     readonly record struct ThreadInfo(uint Pid, uint Tid, IReadOnlyList<string> BranchFiles, ulong TrackUuid, string ThreadName);
 
@@ -550,31 +531,15 @@ public sealed class Processor : IDisposable
         public static IEnumerable<AuxLossRow> ReadRows(string path)
         {
             using var stream = File.OpenRead(path);
-            using var reader = AuxDataLossRowSchema.Schema.CreateReader(stream);
+            using var reader = AuxDataLossRowSchema.CreateRowReader(stream);
+            while (reader.MoveNext())
+                yield return Read(reader);
+        }
 
-            foreach (var token in reader.EnumerateRowGroups())
-            {
-                using var rowGroup = reader.OpenRowGroup(stream, token);
-                var ids = ReadColumn<ulong>(rowGroup, AuxDataLossRowSchema.Schema.Columns[0]);
-                var times = ReadColumn<ulong>(rowGroup, AuxDataLossRowSchema.Schema.Columns[1]);
-                var pids = ReadColumn<uint>(rowGroup, AuxDataLossRowSchema.Schema.Columns[2]);
-                var tids = ReadColumn<uint>(rowGroup, AuxDataLossRowSchema.Schema.Columns[3]);
-                var cpus = ReadColumn<uint>(rowGroup, AuxDataLossRowSchema.Schema.Columns[4]);
-                var flags = ReadColumn<ulong>(rowGroup, AuxDataLossRowSchema.Schema.Columns[5]);
-
-                ValidateRowGroupLengths(path, ids.Length, times, pids, tids, cpus, flags);
-
-                for (var i = 0; i < ids.Length; i++)
-                {
-                    yield return new AuxLossRow(
-                        Id: ids[i],
-                        Time: times[i],
-                        Pid: pids[i],
-                        Tid: tids[i],
-                        Cpu: cpus[i],
-                        Flags: flags[i]);
-                }
-            }
+        static AuxLossRow Read(AuxDataLossRowSchema.RowReader reader)
+        {
+            var row = reader.Current;
+            return new AuxLossRow(row.Id, row.Time, row.Pid, row.Tid, row.Cpu, row.Flags);
         }
     }
 
@@ -583,88 +548,57 @@ public sealed class Processor : IDisposable
         public static IEnumerable<StackFrameRow> ReadRows(string path)
         {
             using var stream = File.OpenRead(path);
-            using var reader = StackFrameRowSchema.Schema.CreateReader(stream);
+            using var reader = StackFrameRowSchema.CreateRowReader(stream);
+            while (reader.MoveNext())
+                yield return Read(reader);
+        }
 
-            foreach (var token in reader.EnumerateRowGroups())
-            {
-                using var rowGroup = reader.OpenRowGroup(stream, token);
-                var frameIds = ReadColumn<ulong>(rowGroup, StackFrameRowSchema.Schema.Columns[0]);
-                var tids = ReadColumn<uint>(rowGroup, StackFrameRowSchema.Schema.Columns[1]);
-                var depths = ReadColumn<uint>(rowGroup, StackFrameRowSchema.Schema.Columns[2]);
-                var startTimes = ReadColumn<ulong>(rowGroup, StackFrameRowSchema.Schema.Columns[3]);
-                var endTimes = ReadColumn<ulong>(rowGroup, StackFrameRowSchema.Schema.Columns[4]);
-                var startTraces = ReadColumn<ulong>(rowGroup, StackFrameRowSchema.Schema.Columns[5]);
-                var endTraces = ReadColumn<ulong>(rowGroup, StackFrameRowSchema.Schema.Columns[6]);
-                var locationIds = ReadColumn<ulong>(rowGroup, StackFrameRowSchema.Schema.Columns[7]);
-                var startReasons = ReadColumn<byte>(rowGroup, StackFrameRowSchema.Schema.Columns[10]);
-                var endReasons = ReadColumn<byte>(rowGroup, StackFrameRowSchema.Schema.Columns[11]);
-                var kinds = ReadColumn<byte>(rowGroup, StackFrameRowSchema.Schema.Columns[12]);
-
-                ValidateRowGroupLengths(path, frameIds.Length, tids, depths, startTimes, endTimes, startTraces, endTraces, locationIds, startReasons, endReasons, kinds);
-
-                for (var i = 0; i < frameIds.Length; i++)
-                {
-                    yield return new StackFrameRow(
-                        FrameId: frameIds[i],
-                        Tid: tids[i],
-                        Depth: depths[i],
-                        StartTime: startTimes[i],
-                        EndTime: endTimes[i],
-                        StartTrace: startTraces[i],
-                        EndTrace: endTraces[i],
-                        LocationId: locationIds[i],
-                        StartReason: (StackFrameBoundaryReason)startReasons[i],
-                        EndReason: (StackFrameBoundaryReason)endReasons[i],
-                        Kind: (StackFrameKind)kinds[i]);
-                }
-            }
+        static StackFrameRow Read(StackFrameRowSchema.RowReader reader)
+        {
+            var row = reader.Current;
+            return new StackFrameRow(
+                FrameId: row.FrameId,
+                Tid: row.Tid,
+                Depth: row.Depth,
+                StartTime: row.StartTime,
+                EndTime: row.EndTime,
+                StartTrace: row.StartTrace,
+                EndTrace: row.EndTrace,
+                LocationId: row.LocationId,
+                StartReason: (StackFrameBoundaryReason)row.StartReason,
+                EndReason: (StackFrameBoundaryReason)row.EndReason,
+                Kind: (StackFrameKind)row.Kind);
         }
     }
 
     static class TraceParquetReader
     {
+        static readonly TraceSampleRowSchema.Projection HintProjection =
+            TraceSampleRowSchema.Projection.IpLocationId |
+            TraceSampleRowSchema.Projection.AddressLocationId |
+            TraceSampleRowSchema.Projection.IpSym |
+            TraceSampleRowSchema.Projection.AddressSym |
+            TraceSampleRowSchema.Projection.IpComm |
+            TraceSampleRowSchema.Projection.AddressComm;
+
         public static IEnumerable<TraceHint> TryReadHints(string path)
         {
             using var stream = File.OpenRead(path);
-            using var reader = TraceSampleRowSchema.Schema.CreateReader(stream);
-
-            foreach (var token in reader.EnumerateRowGroups())
-            {
-                using var rowGroup = reader.OpenRowGroup(stream, token);
-                var ids = ReadColumn<ulong>(rowGroup, TraceSampleRowSchema.Schema.Columns[0]);
-                var ipLocationIds = ReadColumn<ulong>(rowGroup, TraceSampleRowSchema.Schema.Columns[8]);
-                var addressLocationIds = ReadColumn<ulong>(rowGroup, TraceSampleRowSchema.Schema.Columns[10]);
-                var ipSyms = ReadOptionalColumn<byte[]>(rowGroup, TraceSampleRowSchema.Schema.Columns[23], ids.Length);
-                var ipComms = ReadOptionalColumn<byte[]>(rowGroup, TraceSampleRowSchema.Schema.Columns[32], ids.Length);
-                var addressSyms = ReadOptionalColumn<byte[]>(rowGroup, TraceSampleRowSchema.Schema.Columns[35], ids.Length);
-                var addressComms = ReadOptionalColumn<byte[]>(rowGroup, TraceSampleRowSchema.Schema.Columns[44], ids.Length);
-
-                ValidateRowGroupLengths(path, ids.Length, ipLocationIds, addressLocationIds);
-
-                for (var i = 0; i < ids.Length; i++)
-                {
-                    yield return new TraceHint(
-                        IpLocationId: ipLocationIds[i],
-                        AddressLocationId: addressLocationIds[i],
-                        IpSym: ipSyms[i],
-                        AddressSym: addressSyms[i],
-                        IpComm: ipComms[i],
-                        AddressComm: addressComms[i]);
-                }
-            }
+            using var reader = TraceSampleRowSchema.CreateRowReader(stream, HintProjection);
+            while (reader.MoveNext())
+                yield return Read(reader);
         }
 
-        static T?[] ReadOptionalColumn<T>(RowGroupReader rowGroup, Column column, int expected)
-            where T : class
+        static TraceHint Read(TraceSampleRowSchema.RowReader reader)
         {
-            var values = ReadColumn<T>(rowGroup, column);
-            if (values.Length == expected)
-                return values;
-
-            if (values.Length == 0)
-                return new T?[expected];
-
-            return new T?[expected];
+            var row = reader.Current;
+            return new TraceHint(
+                IpLocationId: row.IpLocationId,
+                AddressLocationId: row.AddressLocationId,
+                IpSym: ToArray(row.IpSym),
+                AddressSym: ToArray(row.AddressSym),
+                IpComm: ToArray(row.IpComm),
+                AddressComm: ToArray(row.AddressComm));
         }
     }
 
@@ -681,31 +615,21 @@ public sealed class Processor : IDisposable
         public static IEnumerable<SourceLocationInfo> ReadRows(string path)
         {
             using var stream = File.OpenRead(path);
-            using var reader = SourceLocationRowSchema.Schema.CreateReader(stream);
+            using var reader = SourceLocationRowSchema.CreateRowReader(stream);
+            while (reader.MoveNext())
+                yield return Read(reader);
+        }
 
-            foreach (var token in reader.EnumerateRowGroups())
-            {
-                using var rowGroup = reader.OpenRowGroup(stream, token);
-                var ids = ReadColumn<ulong>(rowGroup, SourceLocationRowSchema.Schema.Columns[0]);
-                var dsos = ReadColumn<byte[]>(rowGroup, SourceLocationRowSchema.Schema.Columns[2]);
-                var relativeAddresses = ReadColumn<ulong>(rowGroup, SourceLocationRowSchema.Schema.Columns[3]);
-                var symbols = ReadColumn<byte[]>(rowGroup, SourceLocationRowSchema.Schema.Columns[4]);
-                var sourceFiles = ReadColumn<byte[]>(rowGroup, SourceLocationRowSchema.Schema.Columns[8]);
-                var sourceLines = ReadColumn<uint>(rowGroup, SourceLocationRowSchema.Schema.Columns[9]);
-
-                ValidateRowGroupLengths(path, ids.Length, dsos, relativeAddresses, symbols, sourceFiles, sourceLines);
-
-                for (var i = 0; i < ids.Length; i++)
-                {
-                    yield return new SourceLocationInfo(
-                        Id: ids[i],
-                        Dso: BytesToString(dsos[i]),
-                        RelativeAddress: relativeAddresses[i],
-                        Symbol: BytesToString(symbols[i]),
-                        SourceFileName: BytesToString(sourceFiles[i]),
-                        SourceLineNumber: sourceLines[i]);
-                }
-            }
+        static SourceLocationInfo Read(SourceLocationRowSchema.RowReader reader)
+        {
+            var row = reader.Current;
+            return new SourceLocationInfo(
+                Id: row.Id,
+                Dso: BytesToString(row.Dso),
+                RelativeAddress: row.RelativeAddress,
+                Symbol: BytesToString(row.Symbol),
+                SourceFileName: BytesToString(row.SourceFileName),
+                SourceLineNumber: row.SourceLineNumber);
         }
     }
 }

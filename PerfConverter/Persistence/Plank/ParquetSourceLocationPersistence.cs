@@ -81,7 +81,6 @@ public sealed unsafe class ParquetSourceLocationPersistence : IDisposable
             row.InlineDepth = entry.InlineDepth;
             row.KeyStrength = entry.KeyStrength;
             row.IsKernelIp = entry.IsKernelIp;
-            writer.Next();
         }
 
         writer.Complete();
@@ -196,7 +195,7 @@ public sealed unsafe class ParquetSourceLocationPersistence : IDisposable
                 return null;
 
             var dsoPath = Encoding.UTF8.GetString(dso.Span);
-            if (dsoPath.Length == 0 || dsoPath[0] == '[' || !File.Exists(dsoPath))
+            if (dsoPath.Length == 0 || dsoPath[0] == '[' || IsPerfJitImage(dsoPath) || !File.Exists(dsoPath))
                 return null;
 
             var table = _tables.GetOrAdd(
@@ -339,6 +338,19 @@ public sealed unsafe class ParquetSourceLocationPersistence : IDisposable
 
     readonly record struct SymbolEntry(ulong Address, string Name);
 
+    /// <summary>
+    /// <c>perf inject --jit</c> writes one tiny ELF image per JIT-compiled method
+    /// (<c>jitted-&lt;pid&gt;-&lt;n&gt;.so</c>), and perf maps (<c>perf-&lt;pid&gt;.map</c>) are text files.
+    /// perf already resolves their single symbol, and the .NET jitdump carries no line tables,
+    /// so starting nm/llvm-symbolizer for each of the thousands of images only burns processes and memory.
+    /// </summary>
+    static bool IsPerfJitImage(string dsoPath)
+    {
+        var fileName = Path.GetFileName(dsoPath.AsSpan());
+        return (fileName.StartsWith("jitted-", StringComparison.Ordinal) && fileName.EndsWith(".so", StringComparison.Ordinal)) ||
+               (fileName.StartsWith("perf-", StringComparison.Ordinal) && fileName.EndsWith(".map", StringComparison.Ordinal));
+    }
+
     sealed class LlvmSourceLineResolver : IDisposable
     {
         readonly string[] _toolPaths = GetToolPaths();
@@ -352,7 +364,7 @@ public sealed unsafe class ParquetSourceLocationPersistence : IDisposable
                 return default;
 
             var dsoPath = Encoding.UTF8.GetString(dso.Span);
-            if (dsoPath.Length == 0 || dsoPath[0] == '[' || !File.Exists(dsoPath))
+            if (dsoPath.Length == 0 || dsoPath[0] == '[' || IsPerfJitImage(dsoPath) || !File.Exists(dsoPath))
                 return default;
 
             var symbolizer = _symbolizers.GetOrAdd(

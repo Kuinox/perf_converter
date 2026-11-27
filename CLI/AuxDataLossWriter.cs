@@ -1,3 +1,4 @@
+using Plank.Schema;
 using Plank.Writing;
 using Temp.Schema.Schema;
 
@@ -34,7 +35,6 @@ static class AuxDataLossWriter
                 row.Tid = lost.Tid;
                 row.Cpu = lost.Cpu;
                 row.Flags = lost.Flags;
-                writer.Next();
                 lossCount++;
             }
 

@@ -11,13 +11,13 @@ public sealed partial class SourceLocationRowSchema
     [ParquetColumn("buildId", Encodings = [EncodingKind.Plain])]
     public ReadOnlyMemory<byte> BuildId { get; set; }
 
-    [ParquetColumn("dso", Encodings = [EncodingKind.RleDictionary])]
+    [ParquetColumn("dso", Encodings = [EncodingKind.RleDictionary], LogicalType = LogicalTypeKind.String)]
     public ReadOnlyMemory<byte> Dso { get; set; }
 
     [ParquetColumn("relativeAddress", Encodings = [EncodingKind.DeltaBinaryPacked])]
     public ulong RelativeAddress { get; set; }
 
-    [ParquetColumn("symbol", Encodings = [EncodingKind.Plain])]
+    [ParquetColumn("symbol", Encodings = [EncodingKind.Plain], LogicalType = LogicalTypeKind.String)]
     public ReadOnlyMemory<byte>? Symbol { get; set; }
 
     [ParquetColumn("symbolOffset", Encodings = [EncodingKind.DeltaBinaryPacked])]
@@ -29,7 +29,7 @@ public sealed partial class SourceLocationRowSchema
     [ParquetColumn("symbolEnd", Encodings = [EncodingKind.DeltaBinaryPacked])]
     public ulong SymbolEnd { get; set; }
 
-    [ParquetColumn("sourceFileName", Encodings = [EncodingKind.RleDictionary])]
+    [ParquetColumn("sourceFileName", Encodings = [EncodingKind.RleDictionary], LogicalType = LogicalTypeKind.String)]
     public ReadOnlyMemory<byte>? SourceFileName { get; set; }
 
     [ParquetColumn("sourceLineNumber", Encodings = [EncodingKind.RleDictionary])]

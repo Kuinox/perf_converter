@@ -1,0 +1,257 @@
+using System.CommandLine;
+using System.Diagnostics;
+using PerfCapture;
+
+namespace CLI;
+
+/// <summary>
+/// <c>record -- &lt;command...&gt;</c>: traces a command with Intel PT, injects .NET JIT code, then converts.
+/// </summary>
+/// <remarks>
+/// Output layout:
+/// <code>
+/// &lt;output&gt;/perf.data        raw Intel PT recording
+/// &lt;output&gt;/jit/             jitdump + one ELF image per JIT-compiled method (perf inject --jit)
+/// &lt;output&gt;/perf.jit.data    recording with the JIT images injected (what gets converted)
+/// &lt;output&gt;/parquet/         Parquet tables, views.sql and README.md
+/// </code>
+/// </remarks>
+static class RecordCommand
+{
+    public static Command Create()
+    {
+        var command = new Command(
+            "record",
+            "Trace a command with Intel PT (user space by default), add .NET JIT symbols, and convert to Parquet.\n" +
+            "Example: record -o mytrace -- dotnet bin/Release/net10.0/App.dll --arg");
+
+        var output = new Option<DirectoryInfo?>(
+            ["--output", "-o"],
+            "Output directory (default: ./trace-<timestamp>)");
+        var kernel = new Option<bool>(
+            "--kernel",
+            "Also trace kernel code (needs root or perf_event_paranoid <= 0 and kptr access)");
+        var cycleAccurate = new Option<bool>(
+            "--cycle-accurate",
+            "Enable cycle-accurate timing packets (cyc=1,mtc=1): finer timestamps, bigger trace");
+        var auxBuffer = new Option<int>(
+            "--aux-buffer-mb",
+            getDefaultValue: () => 64,
+            "Intel PT AUX buffer per CPU in MiB. Too small loses trace data (see aux_loss.parquet); " +
+            "large values need root or a raised 'ulimit -l' / kernel.perf_event_mlock_kb");
+        var noConvert = new Option<bool>(
+            "--no-convert",
+            "Only record (and inject JIT code); do not convert to Parquet");
+        var noDotnet = new Option<bool>(
+            "--no-dotnet",
+            "Do not set the .NET perf-map/jitdump environment variables");
+        var targetCommand = new Argument<string[]>(
+            "command",
+            "Command to trace, after '--'")
+        {
+            Arity = ArgumentArity.OneOrMore
+        };
+
+        var convertOptions = ConvertOptions.Create(includeOutput: false);
+        command.AddOption(output);
+        command.AddOption(kernel);
+        command.AddOption(cycleAccurate);
+        command.AddOption(auxBuffer);
+        command.AddOption(noConvert);
+        command.AddOption(noDotnet);
+        convertOptions.AddTo(command);
+        command.AddArgument(targetCommand);
+
+        command.SetHandler(async context =>
+        {
+            var result = context.ParseResult;
+            var outputDirectory = result.GetValueForOption(output)
+                ?? new DirectoryInfo($"trace-{DateTime.Now:yyyyMMdd-HHmmss}");
+            var settings = new RecordSettings(
+                outputDirectory,
+                result.GetValueForArgument(targetCommand),
+                result.GetValueForOption(kernel),
+                result.GetValueForOption(cycleAccurate),
+                result.GetValueForOption(auxBuffer),
+                result.GetValueForOption(noConvert),
+                !result.GetValueForOption(noDotnet));
+
+            var convertSettings = convertOptions.Read(context, new DirectoryInfo(Path.Combine(outputDirectory.FullName, "parquet")));
+            context.ExitCode = await RunAsync(settings, convertSettings);
+        });
+
+        return command;
+    }
+
+    sealed record RecordSettings(
+        DirectoryInfo Output,
+        string[] Command,
+        bool Kernel,
+        bool CycleAccurate,
+        int AuxBufferMb,
+        bool NoConvert,
+        bool DotNet);
+
+    static async Task<int> RunAsync(RecordSettings settings, ConvertSettings convertSettings)
+    {
+        if (settings.AuxBufferMb <= 0)
+        {
+            Console.Error.WriteLine("--aux-buffer-mb must be positive.");
+            return 1;
+        }
+
+        var output = settings.Output.FullName;
+        var jitDirectory = Path.Combine(output, "jit");
+        var perfData = Path.Combine(output, "perf.data");
+        var injectedPerfData = Path.Combine(output, "perf.jit.data");
+
+        var environment = settings.DotNet
+            ? new DotNetPerfMapOptions { JitDumpDirectory = jitDirectory }.ToEnvironment()
+            : new Dictionary<string, string?>();
+
+        var spec = new CommandCaptureSpec
+        {
+            OutputPath = perfData,
+            OverwriteOutput = true,
+            Event = new IntelPtEventSpec
+            {
+                PrivilegeLevel = settings.Kernel ? IntelPtPrivilegeLevel.UserAndKernel : IntelPtPrivilegeLevel.User,
+                Terms = settings.CycleAccurate ? ["cyc=1", "cyc_thresh=4", "mtc=1"] : []
+            },
+            Buffer = PerfCaptureBufferPolicy.Growing(
+                PerfBufferSize.Mebibytes(1),
+                PerfBufferSize.Mebibytes(settings.AuxBufferMb)),
+            UseKernelCore = settings.Kernel,
+            Target = new CommandTarget(
+                settings.Command[0],
+                settings.Command[1..],
+                Environment.CurrentDirectory,
+                environment)
+        };
+
+        var plan = PerfCapturePlanBuilder.Build(spec);
+        Console.Error.WriteLine($"$ {PerfCommandLineFormatter.Format(plan.RecordCommand)}");
+        foreach (var warning in plan.Warnings)
+            Console.Error.WriteLine($"warning: {warning}");
+
+        if (convertSettings.DryRun)
+        {
+            Console.Error.WriteLine($"$ perf inject -i {perfData} --jit -o {injectedPerfData} -f");
+            Console.Error.WriteLine($"then convert {injectedPerfData} into {convertSettings.Output.FullName}");
+            return 0;
+        }
+
+        Directory.CreateDirectory(output);
+        if (settings.DotNet)
+        {
+            // Stale jit-<pid>.dump files from an earlier run in the same directory would be injected again.
+            if (Directory.Exists(jitDirectory))
+                Directory.Delete(jitDirectory, recursive: true);
+            Directory.CreateDirectory(jitDirectory);
+        }
+
+        foreach (var stale in new[] { perfData, injectedPerfData })
+        {
+            if (File.Exists(stale))
+                File.Delete(stale);
+        }
+
+        var recordExitCode = await RunInheritingConsoleAsync(plan.RecordCommand);
+        if (!File.Exists(perfData) || new FileInfo(perfData).Length == 0)
+        {
+            Console.Error.WriteLine($"perf record failed (exit {recordExitCode}) and wrote no data.");
+            PrintPermissionHint(settings);
+            return recordExitCode == 0 ? 1 : recordExitCode;
+        }
+
+        if (recordExitCode != 0)
+            Console.Error.WriteLine($"warning: perf record exited with {recordExitCode}; converting what was recorded.");
+
+        var inputForConversion = perfData;
+        var hasJitDump = settings.DotNet && Directory.EnumerateFiles(jitDirectory, "jit-*.dump").Any();
+        if (hasJitDump)
+        {
+            Console.Error.WriteLine("Injecting .NET JIT code (perf inject --jit)...");
+            var injectExitCode = await RunInheritingConsoleAsync(new PerfCommandPlan
+            {
+                FileName = "perf",
+                Arguments = ["inject", "-i", perfData, "--jit", "-o", injectedPerfData, "-f"]
+            });
+
+            if (injectExitCode != 0)
+            {
+                Console.Error.WriteLine($"perf inject --jit failed (exit {injectExitCode}).");
+                return injectExitCode;
+            }
+
+            var images = Directory.EnumerateFiles(jitDirectory, "jitted-*.so").Count();
+            Console.Error.WriteLine($"Injected {images:N0} JIT code images.");
+            inputForConversion = injectedPerfData;
+        }
+        else if (settings.DotNet)
+        {
+            Console.Error.WriteLine("No jitdump was written (not a .NET process?); converting without JIT symbols.");
+        }
+
+        if (settings.NoConvert)
+        {
+            Console.Error.WriteLine($"Recorded {inputForConversion}");
+            return 0;
+        }
+
+        return await Program.ConvertAsync(inputForConversion, convertSettings);
+    }
+
+    static async Task<int> RunInheritingConsoleAsync(PerfCommandPlan command)
+    {
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = command.FileName.Value,
+            UseShellExecute = false
+        };
+
+        if (command.WorkingDirectory is not null)
+            startInfo.WorkingDirectory = command.WorkingDirectory;
+
+        foreach (var argument in command.Arguments)
+            startInfo.ArgumentList.Add(argument);
+
+        foreach (var (key, value) in command.Environment)
+        {
+            if (value is null)
+                startInfo.Environment.Remove(key);
+            else
+                startInfo.Environment[key] = value;
+        }
+
+        using var process = Process.Start(startInfo)
+            ?? throw new InvalidOperationException($"Failed to start {command.FileName.Value}.");
+
+        // Ctrl+C reaches perf and the target through the terminal's process group; let perf finish writing.
+        ConsoleCancelEventHandler cancelHandler = static (_, e) => e.Cancel = true;
+        Console.CancelKeyPress += cancelHandler;
+        try
+        {
+            await process.WaitForExitAsync();
+        }
+        finally
+        {
+            Console.CancelKeyPress -= cancelHandler;
+        }
+
+        return process.ExitCode;
+    }
+
+    static void PrintPermissionHint(RecordSettings settings)
+    {
+        Console.Error.WriteLine("""
+            Hints:
+              - 'Permission error mapping pages': the Intel PT AUX buffer exceeds the locked-memory limit.
+                Run as root, raise 'ulimit -l', raise kernel.perf_event_mlock_kb, or lower --aux-buffer-mb.
+              - 'intel_pt' unknown: this CPU/VM has no Intel PT (check /sys/bus/event_source/devices/intel_pt).
+              - Access denied: lower kernel.perf_event_paranoid (user-space tracing needs <= 2, --kernel needs <= 0).
+            """);
+        if (settings.Kernel)
+            Console.Error.WriteLine("  - --kernel uses --kcore, which needs root.");
+    }
+}

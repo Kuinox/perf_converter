@@ -56,7 +56,7 @@ public sealed partial class TraceSampleRowSchema
     [ParquetColumn("addrCorrelatesSym", Encodings = [EncodingKind.RleDictionary])]
     public byte AddrCorrelatesSym { get; set; }
 
-    [ParquetColumn("event", Encodings = [EncodingKind.RleDictionary])]
+    [ParquetColumn("event", Encodings = [EncodingKind.RleDictionary], LogicalType = LogicalTypeKind.String)]
     public ReadOnlyMemory<byte> Event { get; set; }
 
     [ParquetColumn("machinePid", Encodings = [EncodingKind.RleDictionary])]
@@ -65,7 +65,7 @@ public sealed partial class TraceSampleRowSchema
     [ParquetColumn("vcpu", Encodings = [EncodingKind.RleDictionary])]
     public uint Vcpu { get; set; }
 
-    [ParquetColumn("srcFileName", Encodings = [EncodingKind.RleDictionary])]
+    [ParquetColumn("srcFileName", Encodings = [EncodingKind.RleDictionary], LogicalType = LogicalTypeKind.String)]
     public ReadOnlyMemory<byte>? SourceFileName { get; set; }
 
     [ParquetColumn("srcLineNumber", Encodings = [EncodingKind.RleDictionary])]
@@ -74,7 +74,7 @@ public sealed partial class TraceSampleRowSchema
     [ParquetColumn("ipSymoff", Encodings = [EncodingKind.Plain])]
     public uint IpSymoff { get; set; }
 
-    [ParquetColumn("ipSym", Encodings = [EncodingKind.RleDictionary])]
+    [ParquetColumn("ipSym", Encodings = [EncodingKind.RleDictionary], LogicalType = LogicalTypeKind.String)]
     public ReadOnlyMemory<byte>? IpSym { get; set; }
 
     [ParquetColumn("ipSymStart", Encodings = [EncodingKind.DeltaBinaryPacked])]
@@ -83,7 +83,7 @@ public sealed partial class TraceSampleRowSchema
     [ParquetColumn("ipSymEnd", Encodings = [EncodingKind.DeltaBinaryPacked])]
     public ulong IpSymEnd { get; set; }
 
-    [ParquetColumn("ipDso", Encodings = [EncodingKind.RleDictionary])]
+    [ParquetColumn("ipDso", Encodings = [EncodingKind.RleDictionary], LogicalType = LogicalTypeKind.String)]
     public ReadOnlyMemory<byte>? IpDso { get; set; }
 
     [ParquetColumn("ipSymBinding", Encodings = [EncodingKind.RleDictionary])]
@@ -101,7 +101,7 @@ public sealed partial class TraceSampleRowSchema
     [ParquetColumn("ipFiltered", Encodings = [EncodingKind.RleDictionary])]
     public byte IpFiltered { get; set; }
 
-    [ParquetColumn("ipComm", Encodings = [EncodingKind.RleDictionary])]
+    [ParquetColumn("ipComm", Encodings = [EncodingKind.RleDictionary], LogicalType = LogicalTypeKind.String)]
     public ReadOnlyMemory<byte>? IpComm { get; set; }
 
     [ParquetColumn("haveAddress", Encodings = [EncodingKind.RleDictionary])]
@@ -110,7 +110,7 @@ public sealed partial class TraceSampleRowSchema
     [ParquetColumn("addressSymoff", Encodings = [EncodingKind.Plain])]
     public uint AddressSymoff { get; set; }
 
-    [ParquetColumn("addressSym", Encodings = [EncodingKind.RleDictionary])]
+    [ParquetColumn("addressSym", Encodings = [EncodingKind.RleDictionary], LogicalType = LogicalTypeKind.String)]
     public ReadOnlyMemory<byte>? AddressSym { get; set; }
 
     [ParquetColumn("addressSymStart", Encodings = [EncodingKind.DeltaBinaryPacked])]
@@ -119,7 +119,7 @@ public sealed partial class TraceSampleRowSchema
     [ParquetColumn("addressSymEnd", Encodings = [EncodingKind.DeltaBinaryPacked])]
     public ulong AddressSymEnd { get; set; }
 
-    [ParquetColumn("addressDso", Encodings = [EncodingKind.RleDictionary])]
+    [ParquetColumn("addressDso", Encodings = [EncodingKind.RleDictionary], LogicalType = LogicalTypeKind.String)]
     public ReadOnlyMemory<byte>? AddressDso { get; set; }
 
     [ParquetColumn("addressSymBinding", Encodings = [EncodingKind.RleDictionary])]
@@ -137,6 +137,6 @@ public sealed partial class TraceSampleRowSchema
     [ParquetColumn("addressFiltered", Encodings = [EncodingKind.RleDictionary])]
     public byte AddressFiltered { get; set; }
 
-    [ParquetColumn("addressComm", Encodings = [EncodingKind.RleDictionary])]
+    [ParquetColumn("addressComm", Encodings = [EncodingKind.RleDictionary], LogicalType = LogicalTypeKind.String)]
     public ReadOnlyMemory<byte>? AddressComm { get; set; }
 }

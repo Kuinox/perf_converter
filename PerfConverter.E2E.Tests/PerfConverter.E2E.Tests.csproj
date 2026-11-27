@@ -9,6 +9,9 @@
 
   <ItemGroup>
     <None Include="Targets\*.c" CopyToOutputDirectory="PreserveNewest" />
+    <!-- The .NET target is built by the test itself, not compiled into the test assembly. -->
+    <Compile Remove="Targets\**" />
+    <None Include="Targets\dotnet\*.cs;Targets\dotnet\*.csproj" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

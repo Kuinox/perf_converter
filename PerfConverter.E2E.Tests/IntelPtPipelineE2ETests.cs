@@ -9,7 +9,7 @@ using Temp.Schema.Schema;
 namespace PerfConverter.E2E.Tests;
 
 [Category("E2E")]
-public sealed class IntelPtPipelineE2ETests
+public sealed partial class IntelPtPipelineE2ETests
 {
     const ulong SampleMatchToleranceNs = 5_000_000;
 
@@ -677,8 +677,7 @@ public sealed class IntelPtPipelineE2ETests
                 {string.Join('\n', missing)}
 
                 Publish them once on this machine before running the E2E test:
-                dotnet publish PerfConverter/PerfConverter.csproj -c Release -r linux-x64 -p:NativeLib=Shared -p:PublishDir=PerfConverter/artifacts/e2e-dlfilter/
-                dotnet publish CLI/CLI.csproj -c Release -r linux-x64 --self-contained false /p:UseAppHost=false /p:PerfConverterSourcePath="$(pwd)/PerfConverter/artifacts/e2e-dlfilter/PerfConverter.so"
+                dotnet publish CLI/CLI.csproj -c Release -r linux-x64 --self-contained false /p:UseAppHost=false
                 dotnet publish StackFixer/StackFixer.csproj -c Release -r linux-x64 --self-contained false /p:UseAppHost=false
                 dotnet publish PerfToPerfetto/PerfToPerfetto.csproj -c Release -r linux-x64 --self-contained false /p:UseAppHost=false
                 """);
@@ -782,19 +781,6 @@ public sealed class IntelPtPipelineE2ETests
         return result;
     }
 
-    static T[] ReadColumn<T>(RowGroupReader rowGroup, Column column)
-    {
-        var values = new List<T>();
-        foreach (var page in rowGroup.Column<T>(column).Pages)
-        {
-            var span = page.Values.Span;
-            for (var i = 0; i < span.Length; i++)
-                values.Add(span[i]);
-        }
-
-        return [.. values];
-    }
-
     static bool IsPermissionFailure(CommandResult result)
     {
         var output = CombinedOutput(result);
@@ -842,36 +828,22 @@ public sealed class IntelPtPipelineE2ETests
         {
             var rows = new List<StackFrame>();
             using var stream = File.OpenRead(path);
-            using var reader = StackFrameRowSchema.Schema.CreateReader(stream);
+            using var reader = StackFrameRowSchema.CreateRowReader(stream);
 
-            foreach (var token in reader.EnumerateRowGroups())
+            foreach (var row in reader)
             {
-                using var rowGroup = reader.OpenRowGroup(stream, token);
-                var frameIds = ReadColumn<ulong>(rowGroup, StackFrameRowSchema.Schema.Columns[0]);
-                var tids = ReadColumn<uint>(rowGroup, StackFrameRowSchema.Schema.Columns[1]);
-                var depths = ReadColumn<uint>(rowGroup, StackFrameRowSchema.Schema.Columns[2]);
-                var startTimes = ReadColumn<ulong>(rowGroup, StackFrameRowSchema.Schema.Columns[3]);
-                var endTimes = ReadColumn<ulong>(rowGroup, StackFrameRowSchema.Schema.Columns[4]);
-                var startTraces = ReadColumn<ulong>(rowGroup, StackFrameRowSchema.Schema.Columns[5]);
-                var endTraces = ReadColumn<ulong>(rowGroup, StackFrameRowSchema.Schema.Columns[6]);
-                var locationIds = ReadColumn<ulong>(rowGroup, StackFrameRowSchema.Schema.Columns[7]);
-                var startReasons = ReadColumn<byte>(rowGroup, StackFrameRowSchema.Schema.Columns[10]);
-                var endReasons = ReadColumn<byte>(rowGroup, StackFrameRowSchema.Schema.Columns[11]);
-
-                for (var i = 0; i < frameIds.Length; i++)
-                {
-                    rows.Add(new StackFrame(
-                        frameIds[i],
-                        tids[i],
-                        depths[i],
-                        startTimes[i],
-                        endTimes[i],
-                        startTraces[i],
-                        endTraces[i],
-                        locationIds[i],
-                        (StackFrameBoundaryReason)startReasons[i],
-                        (StackFrameBoundaryReason)endReasons[i]));
-                }
+                rows.Add(new StackFrame(
+                    row.FrameId,
+                    row.Tid,
+                    row.Depth,
+                    row.StartTime,
+                    row.EndTime,
+                    row.StartTrace,
+                    row.EndTrace,
+                    row.LocationId,
+                    (StackFrameBoundaryReason)row.StartReason,
+                    (StackFrameBoundaryReason)row.EndReason,
+                    row.ParentFrameId));
             }
 
             return rows;
@@ -884,23 +856,19 @@ public sealed class IntelPtPipelineE2ETests
         {
             var rows = new Dictionary<ulong, SourceLocation>();
             using var stream = File.OpenRead(path);
-            using var reader = SourceLocationRowSchema.Schema.CreateReader(stream);
+            using var reader = SourceLocationRowSchema.CreateRowReader(
+                stream,
+                SourceLocationRowSchema.Projection.Id | SourceLocationRowSchema.Projection.Symbol);
 
-            foreach (var token in reader.EnumerateRowGroups())
+            foreach (var row in reader)
             {
-                using var rowGroup = reader.OpenRowGroup(stream, token);
-                var ids = ReadColumn<ulong>(rowGroup, SourceLocationRowSchema.Schema.Columns[0]);
-                var symbols = ReadColumn<byte[]>(rowGroup, SourceLocationRowSchema.Schema.Columns[4]);
-
-                for (var i = 0; i < ids.Length; i++)
-                    rows[ids[i]] = new SourceLocation(BytesToString(symbols[i]));
+                var symbol = row.Symbol;
+                rows[row.Id] = new SourceLocation(
+                    symbol.IsNull || symbol.Value.IsEmpty ? null : Encoding.UTF8.GetString(symbol.Value));
             }
 
             return rows;
         }
-
-        static string? BytesToString(byte[]? bytes)
-            => bytes is { Length: > 0 } ? Encoding.UTF8.GetString(bytes) : null;
     }
 
     sealed class StackEndpointComparer : IComparer<StackEndpoint>
@@ -953,7 +921,8 @@ public sealed class IntelPtPipelineE2ETests
         ulong EndTrace,
         ulong LocationId,
         StackFrameBoundaryReason StartReason,
-        StackFrameBoundaryReason EndReason);
+        StackFrameBoundaryReason EndReason,
+        ulong ParentFrameId = 0);
 
     readonly record struct SourceLocation(string? Symbol);
 

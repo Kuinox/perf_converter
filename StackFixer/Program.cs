@@ -18,33 +18,11 @@ class Program
             return 1;
         }
 
-        var inputFolder = args[0];
-        var outputFile = args.Length == 2
-            ? args[1]
-            : Path.Combine(inputFolder, "stack_frames.parquet");
-
-        if (!Directory.Exists(inputFolder))
-        {
-            Console.Error.WriteLine($"Input folder does not exist: {inputFolder}");
-            return 1;
-        }
-
         try
         {
-            if (File.Exists(outputFile))
-                File.Delete(outputFile);
-
-            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outputFile))!);
-            using var output = File.Create(outputFile);
-            var writerOptions = new ParquetWriterOptions { Compression = CompressionKind.Snappy };
-            var writer = StackFrameRowSchema.CreateRowWriter(output, writerOptions);
-            var processor = new StackReconstructionProcessor();
-            processor.Process(inputFolder);
-            processor.WriteRows(writer);
-            writer.Complete();
-
-            Console.WriteLine(
-                $"Wrote {outputFile}. Frames: {processor.Frames}, calls: {processor.Calls}, ignored calls: {processor.IgnoredCalls}, returns: {processor.Returns}, skipped returns: {processor.SkippedReturns}, ignored returns: {processor.IgnoredReturns}, resyncs: {processor.Resyncs}, dropped frames: {processor.DroppedFrames}, trace clips: {processor.TraceClips}, aux losses: {processor.AuxLossesApplied}");
+            var outputFile = args.Length == 2 ? args[1] : null;
+            var summary = StackFrameReconstruction.Run(args[0], outputFile, Console.Out);
+            Console.WriteLine(summary);
             return 0;
         }
         catch (Exception ex)
@@ -55,7 +33,38 @@ class Program
     }
 }
 
-sealed class StackReconstructionProcessor
+/// <summary>
+/// Rebuilds call stacks from the Intel PT branch parquet files written by the PerfConverter dlfilter
+/// and writes them to <c>stack_frames.parquet</c>.
+/// </summary>
+public static class StackFrameReconstruction
+{
+    public const string DefaultFileName = "stack_frames.parquet";
+
+    /// <summary>Reconstructs stack frames and returns a one-line summary.</summary>
+    public static string Run(string inputFolder, string? outputFile = null, TextWriter? log = null)
+    {
+        outputFile ??= Path.Combine(inputFolder, DefaultFileName);
+        if (!Directory.Exists(inputFolder))
+            throw new DirectoryNotFoundException($"Input folder does not exist: {inputFolder}");
+
+        if (File.Exists(outputFile))
+            File.Delete(outputFile);
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outputFile))!);
+        using var output = File.Create(outputFile);
+        var writerOptions = new ParquetWriterOptions { Compression = CompressionKind.Snappy };
+        var writer = StackFrameRowSchema.CreateRowWriter(output, writerOptions);
+        var processor = new StackReconstructionProcessor(log ?? TextWriter.Null);
+        processor.Process(inputFolder);
+        processor.WriteRows(writer);
+        writer.Complete();
+
+        return $"Wrote {outputFile}. Frames: {processor.Frames}, calls: {processor.Calls}, ignored calls: {processor.IgnoredCalls}, returns: {processor.Returns}, skipped returns: {processor.SkippedReturns}, ignored returns: {processor.IgnoredReturns}, resyncs: {processor.Resyncs}, dropped frames: {processor.DroppedFrames}, trace clips: {processor.TraceClips}, aux losses: {processor.AuxLossesApplied}";
+    }
+}
+
+sealed class StackReconstructionProcessor(TextWriter log)
 {
     public ulong Frames { get; private set; }
     public ulong Calls { get; private set; }
@@ -76,7 +85,7 @@ sealed class StackReconstructionProcessor
 
     public void Process(string inputDirectory)
     {
-        _auxLosses = AuxLossParquetReader.ReadByTid(inputDirectory);
+        _auxLosses = AuxLossParquetReader.ReadByTid(inputDirectory, log);
         _sourceLocations = SourceLocationParquetReader.Read(inputDirectory);
         _functionEntries = SourceLocationParquetReader.GetFunctionEntries(_sourceLocations.Values);
 
@@ -102,7 +111,7 @@ sealed class StackReconstructionProcessor
             row.StartReason = (byte)frame.StartReason;
             row.EndReason = (byte)frame.EndReason;
             row.Kind = (byte)frame.Kind;
-            writer.Next();
+            row.ParentFrameId = frame.ParentFrameId;
         }
     }
 
@@ -115,7 +124,7 @@ sealed class StackReconstructionProcessor
 
         foreach (var branchFile in branchFiles)
         {
-            Console.WriteLine($"Reconstructing tid={tid} from {branchFile}...");
+            log.WriteLine($"Reconstructing tid={tid} from {branchFile}...");
             foreach (var row in TraceParquetReader.ReadRows(branchFile))
             {
                 ApplyAuxLossesBefore(row, state, auxLosses);
@@ -491,7 +500,21 @@ sealed class StackReconstructionProcessor
                 while (usedDepths.Contains(depth))
                     depth++;
 
-                var normalized = frame with { Depth = depth };
+                // Every active frame contains this one, so the one just above it in depth is its caller.
+                var parentFrameId = 0UL;
+                if (depth > 0)
+                {
+                    foreach (var open in active)
+                    {
+                        if (open.Depth == depth - 1)
+                        {
+                            parentFrameId = open.FrameId;
+                            break;
+                        }
+                    }
+                }
+
+                var normalized = frame with { Depth = depth, ParentFrameId = parentFrameId };
                 active.Add(normalized);
                 yield return normalized;
             }
@@ -532,31 +555,6 @@ sealed class StackReconstructionProcessor
         }
 
         return parsed;
-    }
-
-    static T[] ReadColumn<T>(RowGroupReader rowGroup, Column column)
-    {
-        var values = new List<T>();
-        foreach (var page in rowGroup.Column<T>(column).Pages)
-        {
-            var span = page.Values.Span;
-            for (var i = 0; i < span.Length; i++)
-                values.Add(span[i]);
-        }
-
-        return [.. values];
-    }
-
-    static void ValidateRowGroupLengths(string path, int expected, params Array[] values)
-    {
-        foreach (var value in values)
-            ValidateLength(path, expected, value.Length);
-    }
-
-    static void ValidateLength(string path, int expected, int actual)
-    {
-        if (actual != expected)
-            throw new InvalidDataException($"Parquet column length mismatch in '{path}'. Expected {expected}, got {actual}.");
     }
 
     readonly record struct ThreadBranchFiles(uint Tid, IReadOnlyList<string> Files);
@@ -608,7 +606,8 @@ sealed class StackReconstructionProcessor
         uint StartCpu,
         uint EndCpu,
         StackFrameBoundaryReason StartReason,
-        StackFrameBoundaryReason EndReason);
+        StackFrameBoundaryReason EndReason,
+        ulong ParentFrameId = 0);
 
     sealed class ThreadStackState(uint tid)
     {
@@ -645,35 +644,33 @@ sealed class StackReconstructionProcessor
         public static IEnumerable<TraceRow> ReadRows(string path)
         {
             using var stream = File.OpenRead(path);
-            using var reader = TraceSampleRowSchema.Schema.CreateReader(stream);
+            using var reader = TraceSampleRowSchema.CreateRowReader(stream, Projection);
+            while (reader.MoveNext())
+                yield return Read(reader);
+        }
 
-            foreach (var token in reader.EnumerateRowGroups())
-            {
-                using var rowGroup = reader.OpenRowGroup(stream, token);
-                var ids = ReadColumn<ulong>(rowGroup, TraceSampleRowSchema.Schema.Columns[0]);
-                var tids = ReadColumn<uint>(rowGroup, TraceSampleRowSchema.Schema.Columns[3]);
-                var times = ReadColumn<ulong>(rowGroup, TraceSampleRowSchema.Schema.Columns[4]);
-                var cpus = ReadColumn<uint>(rowGroup, TraceSampleRowSchema.Schema.Columns[5]);
-                var flags = ReadColumn<uint>(rowGroup, TraceSampleRowSchema.Schema.Columns[6]);
-                var cpuModes = ReadColumn<byte>(rowGroup, TraceSampleRowSchema.Schema.Columns[15]);
-                var ipLocationIds = ReadColumn<ulong>(rowGroup, TraceSampleRowSchema.Schema.Columns[8]);
-                var addressLocationIds = ReadColumn<ulong>(rowGroup, TraceSampleRowSchema.Schema.Columns[10]);
+        static readonly TraceSampleRowSchema.Projection Projection =
+            TraceSampleRowSchema.Projection.Id |
+            TraceSampleRowSchema.Projection.Tid |
+            TraceSampleRowSchema.Projection.Time |
+            TraceSampleRowSchema.Projection.Cpu |
+            TraceSampleRowSchema.Projection.Flags |
+            TraceSampleRowSchema.Projection.Cpumode |
+            TraceSampleRowSchema.Projection.IpLocationId |
+            TraceSampleRowSchema.Projection.AddressLocationId;
 
-                ValidateRowGroupLengths(path, ids.Length, tids, times, cpus, flags, cpuModes, ipLocationIds, addressLocationIds);
-
-                for (var i = 0; i < ids.Length; i++)
-                {
-                    yield return new TraceRow(
-                        Id: ids[i],
-                        Tid: tids[i],
-                        Time: times[i],
-                        Cpu: cpus[i],
-                        Flags: flags[i],
-                        CpuMode: (PerfCpuMode)cpuModes[i],
-                        IpLocationId: ipLocationIds[i],
-                        AddressLocationId: addressLocationIds[i]);
-                }
-            }
+        static TraceRow Read(TraceSampleRowSchema.RowReader reader)
+        {
+            var row = reader.Current;
+            return new TraceRow(
+                Id: row.Id,
+                Tid: row.Tid,
+                Time: row.Time,
+                Cpu: row.Cpu,
+                Flags: row.Flags,
+                CpuMode: (PerfCpuMode)row.Cpumode,
+                IpLocationId: row.IpLocationId,
+                AddressLocationId: row.AddressLocationId);
         }
     }
 
@@ -705,7 +702,7 @@ sealed class StackReconstructionProcessor
 
     static class AuxLossParquetReader
     {
-        public static IReadOnlyDictionary<uint, Queue<AuxLossRow>> ReadByTid(string inputDirectory)
+        public static IReadOnlyDictionary<uint, Queue<AuxLossRow>> ReadByTid(string inputDirectory, TextWriter log)
         {
             var path = FindAuxLossFile(inputDirectory);
             if (path is null)
@@ -716,7 +713,7 @@ sealed class StackReconstructionProcessor
                 .ToDictionary(
                     group => group.Key,
                     group => new Queue<AuxLossRow>(group.OrderBy(row => row.Time)));
-            Console.WriteLine($"Loaded {rows.Sum(pair => pair.Value.Count)} AUX loss entries from {path}");
+            log.WriteLine($"Loaded {rows.Sum(pair => pair.Value.Count)} AUX loss entries from {path}");
             return rows;
         }
 
@@ -741,20 +738,15 @@ sealed class StackReconstructionProcessor
         static IEnumerable<AuxLossRow> ReadRows(string path)
         {
             using var stream = File.OpenRead(path);
-            using var reader = AuxDataLossRowSchema.Schema.CreateReader(stream);
+            using var reader = AuxDataLossRowSchema.CreateRowReader(stream);
+            while (reader.MoveNext())
+                yield return Read(reader);
+        }
 
-            foreach (var token in reader.EnumerateRowGroups())
-            {
-                using var rowGroup = reader.OpenRowGroup(stream, token);
-                var times = ReadColumn<ulong>(rowGroup, AuxDataLossRowSchema.Schema.Columns[1]);
-                var tids = ReadColumn<uint>(rowGroup, AuxDataLossRowSchema.Schema.Columns[3]);
-                var cpus = ReadColumn<uint>(rowGroup, AuxDataLossRowSchema.Schema.Columns[4]);
-
-                ValidateRowGroupLengths(path, times.Length, tids, cpus);
-
-                for (var i = 0; i < times.Length; i++)
-                    yield return new AuxLossRow(times[i], tids[i], cpus[i]);
-            }
+        static AuxLossRow Read(AuxDataLossRowSchema.RowReader reader)
+        {
+            var row = reader.Current;
+            return new AuxLossRow(row.Time, row.Tid, row.Cpu);
         }
     }
 
@@ -768,23 +760,19 @@ sealed class StackReconstructionProcessor
 
             var rows = new Dictionary<ulong, SourceLocationKey>();
             using var stream = File.OpenRead(path);
-            using var reader = SourceLocationRowSchema.Schema.CreateReader(stream);
+            using var reader = SourceLocationRowSchema.CreateRowReader(
+                stream,
+                SourceLocationRowSchema.Projection.Id |
+                SourceLocationRowSchema.Projection.Dso |
+                SourceLocationRowSchema.Projection.RelativeAddress |
+                SourceLocationRowSchema.Projection.Symbol);
 
-            foreach (var token in reader.EnumerateRowGroups())
+            foreach (var row in reader)
             {
-                using var rowGroup = reader.OpenRowGroup(stream, token);
-                var ids = ReadColumn<ulong>(rowGroup, SourceLocationRowSchema.Schema.Columns[0]);
-                var dsos = ReadColumn<byte[]>(rowGroup, SourceLocationRowSchema.Schema.Columns[2]);
-                var relativeAddresses = ReadColumn<ulong>(rowGroup, SourceLocationRowSchema.Schema.Columns[3]);
-                var symbols = ReadColumn<byte[]?>(rowGroup, SourceLocationRowSchema.Schema.Columns[4]);
-
-                ValidateRowGroupLengths(path, ids.Length, dsos, relativeAddresses, symbols);
-
-                for (var i = 0; i < ids.Length; i++)
-                    rows[ids[i]] = new SourceLocationKey(
-                        ToUtf8String(dsos[i]),
-                        relativeAddresses[i],
-                        ToUtf8String(symbols[i]));
+                rows[row.Id] = new SourceLocationKey(
+                    ToUtf8String(row.Dso),
+                    row.RelativeAddress,
+                    ToUtf8String(row.Symbol));
             }
 
             return rows;
@@ -806,8 +794,9 @@ sealed class StackReconstructionProcessor
             return entries;
         }
 
-        static string ToUtf8String(byte[]? value)
-            => value is { Length: > 0 } ? System.Text.Encoding.UTF8.GetString(value) : string.Empty;
+        static string ToUtf8String(Plank.RowApi.RowReaderBinaryValue value)
+            => value.IsNull ? string.Empty : System.Text.Encoding.UTF8.GetString(value.Value);
+
 
     }
 }
