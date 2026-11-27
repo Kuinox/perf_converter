@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PerfConverter trace</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <header class="toolbar">
+    <div class="brand">⚡ <b>Trace</b> <span id="trace-title"></span></div>
+    <input id="search" type="search" placeholder="Highlight functions…  ( / )" autocomplete="off" spellcheck="false">
+    <span id="search-count" class="muted"></span>
+    <div class="spacer"></div>
+    <button id="fit" title="Show everything (0)">Fit</button>
+    <button id="help-button" title="Keyboard and mouse">?</button>
+    <span id="stats" class="muted mono"></span>
+  </header>
+  <main>
+    <section id="timeline" class="timeline">
+      <canvas class="gl"></canvas>
+      <canvas class="overlay"></canvas>
+      <div id="loading" class="loading">Loading report…</div>
+    </section>
+    <div id="splitter" class="splitter" title="Drag to resize"></div>
+    <aside id="side" class="side">
+      <nav class="tabs">
+        <button data-tab="details" class="active">Details</button>
+        <button data-tab="functions">Functions</button>
+        <button data-tab="markers">Data quality</button>
+        <button data-tab="agent" id="agent-tab">Agent</button>
+      </nav>
+      <div class="tab-body" id="tab-details"><p class="muted">Click a frame or an instruction.</p></div>
+      <div class="tab-body hidden" id="tab-functions">
+        <input id="function-filter" type="search" placeholder="Filter functions" spellcheck="false">
+        <div class="function-table-wrap"><table class="function-table"><thead><tr>
+          <th data-sort="name">Function</th><th data-sort="calls" class="num">Calls</th><th data-sort="self" class="num">Self</th><th data-sort="incl" class="num">Total</th><th data-sort="max" class="num">Max</th>
+        </tr></thead><tbody></tbody></table></div>
+      </div>
+      <div class="tab-body hidden" id="tab-markers"></div>
+      <div class="tab-body hidden" id="tab-agent">
+        <div id="agent-status" class="muted"></div>
+        <div id="agent-log" class="agent-log"></div>
+        <form id="agent-form">
+          <textarea id="agent-input" rows="3" placeholder="Ask your agent about what you are looking at (the current view and selection are sent along)…"></textarea>
+          <button type="submit">Send</button>
+        </form>
+      </div>
+    </aside>
+  </main>
+  <div id="tooltip" class="tooltip hidden"></div>
+  <div id="help" class="help hidden">
+    <h3>Navigation</h3>
+    <table>
+      <tr><td>Wheel / W S</td><td>Zoom around the cursor</td></tr>
+      <tr><td>Drag / A D / horizontal wheel</td><td>Pan (drag also scrolls tracks)</td></tr>
+      <tr><td>Shift + wheel</td><td>Scroll tracks</td></tr>
+      <tr><td>Shift + drag</td><td>Zoom to a time range</td></tr>
+      <tr><td>Click / double-click</td><td>Select / zoom to a frame or instruction</td></tr>
+      <tr><td>Arrows</td><td>Parent, child, previous, next call</td></tr>
+      <tr><td>F / 0 / Esc</td><td>Zoom to selection / fit all / clear</td></tr>
+      <tr><td>/</td><td>Highlight functions by name</td></tr>
+    </table>
+    <p class="muted">Zoom in far enough and the lane under each thread header shows the executed code blocks, then every instruction with its disassembly. Times between Intel PT timing packets are interpolated.</p>
+  </div>
+  <script type="module" src="js/main.js"></script>
+</body>
+</html>

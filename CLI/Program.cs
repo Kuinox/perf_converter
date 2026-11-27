@@ -20,10 +20,12 @@ internal class Program
         try
         {
             var rootCommand = new RootCommand(
-                "PerfConverter - record Intel PT traces (with .NET JIT symbols) and convert them to Parquet for SQL analysis.\n" +
-                "  record  -- <command...>   trace a command, then convert it (see 'record --help')\n" +
-                "  convert <perf.data>       convert an existing recording\n" +
-                "  <perf.data>               same as 'convert'");
+                "PerfConverter - record Intel PT traces (with .NET JIT code), convert them to Parquet for SQL, and explore them in a web viewer.\n" +
+                "  record -- <command...>   trace a command, convert it and rebuild call stacks\n" +
+                "  convert <perf.data>      convert an existing recording ('<perf.data>' alone works too)\n" +
+                "  report <parquet-dir>     build the web report (timeline down to single instructions)\n" +
+                "  view <dir>               serve the viewer + live agent channel + MCP endpoint\n" +
+                "  mcp [dir]                MCP server on stdio for your agent (open_trace, sql, show_frame, …)");
 
             // Legacy form 'CLI <perf.data>'; hidden so it does not clutter the subcommands' usage.
             var legacyInput = new Argument<string?>("input-file", () => null, "Path to the perf data file or directory (same as 'convert').")
@@ -59,6 +61,9 @@ internal class Program
             });
             rootCommand.AddCommand(convertCommand);
             rootCommand.AddCommand(RecordCommand.Create());
+            rootCommand.AddCommand(ReportCommand.Create());
+            rootCommand.AddCommand(Viewer.ViewCommand.CreateView());
+            rootCommand.AddCommand(Viewer.ViewCommand.CreateMcp());
 
             return await rootCommand.InvokeAsync(args);
         }
@@ -93,6 +98,7 @@ internal class Program
         QueryKit.Write(settings.Output.FullName, Path.GetFullPath(inputPath));
         Console.Error.WriteLine($"Parquet output: {settings.Output.FullName}");
         Console.Error.WriteLine($"Query it:      cd {settings.Output.FullName} && duckdb -init {QueryKit.ViewsFileName}   (schema: {QueryKit.ReadmeFileName})");
+        Console.Error.WriteLine($"View it:       perfconverter view {settings.Output.FullName}");
         return 0;
     }
 

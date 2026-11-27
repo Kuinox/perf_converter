@@ -1,16 +1,22 @@
 # PerfConverter
 
-Record a program with **Intel Processor Trace** (every branch it takes, with timestamps), including
-**.NET JIT-compiled code**, and turn it into **Parquet** tables that can be explored with SQL
-(DuckDB, Polars, Spark, …). The output ships with ready-made DuckDB views and a README, so an
-agent can query a trace without knowing this code base.
+Record a program with **Intel Processor Trace** (every branch it takes), including **.NET JIT-compiled
+code**, then:
+
+- explore it in a **web viewer** that stays at 60 fps on millions of calls, from the whole run down to every
+  executed instruction with its disassembly;
+- work on it **with your agent**: the agent sees what you select in the viewer, answers your questions there,
+  and points at things (select, highlight, annotate) through MCP;
+- query it with **SQL**: Parquet tables with ready-made DuckDB views and a README, so an agent can analyse a
+  trace without knowing this code base.
 
 ```bash
-# trace a .NET program, convert, rebuild call stacks: one command
-dotnet CLI.dll record -o mytrace -- dotnet bin/Release/net10.0/MyApp.dll --some-arg
+dotnet tool install -g PerfConverter            # the 'perfconverter' command (Linux x64)
 
-cd mytrace/parquet
-duckdb -init views.sql -c "SELECT method, calls, self_ns/1e6 AS self_ms FROM function_profile WHERE is_jit ORDER BY self_ns DESC LIMIT 20"
+perfconverter record -o mytrace -- dotnet bin/Release/net10.0/MyApp.dll --some-arg
+perfconverter view mytrace                       # builds the report, opens http://127.0.0.1:7300/
+
+cd mytrace/parquet && duckdb -init views.sql -c "SELECT method, calls, self_ns/1e6 AS self_ms FROM function_profile WHERE is_jit ORDER BY self_ns DESC LIMIT 20"
 ```
 
 ## Requirements
@@ -27,17 +33,20 @@ duckdb -init views.sql -c "SELECT method, calls, self_ns/1e6 AS self_ms FROM fun
 ```bash
 git submodule update --init --recursive Plank   # Perfetto protos: see "Perfetto" below
 dotnet publish CLI/CLI.csproj -c Release -r linux-x64 --self-contained false /p:UseAppHost=false
-# -> CLI/bin/Release/net10.0/linux-x64/publish/{CLI.dll, PerfConverter.so}
+# -> CLI/bin/Release/net10.0/linux-x64/publish/{CLI.dll, PerfConverter.so, viewer/, …}
+dotnet pack CLI/CLI.csproj -c Release -o out    # dotnet tool package (PerfConverter.<version>.nupkg)
+dotnet tool install -g PerfConverter --add-source out
 ```
 
-Publishing the CLI also publishes the NativeAOT dlfilter `PerfConverter.so` next to it.
+Publishing the CLI also publishes the NativeAOT dlfilter `PerfConverter.so` next to it. From a checkout,
+`dotnet CLI.dll <command>` is the same as `perfconverter <command>`.
 
 ## Usage
 
 ### `record`: trace and convert in one go
 
 ```
-dotnet CLI.dll record [options] -- <command> [args...]
+perfconverter record [options] -- <command> [args...]
   -o, --output <dir>      output directory (default ./trace-<timestamp>)
   --kernel                also trace kernel code (root)
   --cycle-accurate        cyc/mtc packets: finer timestamps, bigger trace
@@ -82,11 +91,65 @@ and the measured call counts match the program (ReadyToRun kept on, as in produc
 ### `convert`: an existing recording
 
 ```bash
-dotnet CLI.dll convert perf.data -o parquet_output      # or the legacy form: dotnet CLI.dll perf.data -o ...
+perfconverter convert perf.data -o parquet_output      # or the legacy form: perfconverter perf.data -o ...
 ```
 
 Default `perf script` arguments: `-f --itrace=be --no-inline` (branches and decode errors). Override with
 `--perf-args`; `--instructions` adds `i0ns`.
+
+### `view`: the trace viewer
+
+```bash
+perfconverter view mytrace            # a record output dir, a parquet dir or a report dir
+perfconverter report mytrace/parquet  # only build the static report (mytrace/report)
+```
+
+The report is a static folder: the viewer plus a binary index of frames, branches and disassembled code
+([docs/report-format.md](docs/report-format.md)); expect a size similar to the parquet output. `view`
+serves it with HTTP range requests and adds the live agent channel; any static server that supports range
+requests also works for browsing without the agent.
+
+- **Timeline**: one flame chart per thread; colour = function (managed code warm, native cool, runtime
+  stubs grey). Wheel / W S zoom around the cursor, drag / A D pan, Shift+drag zooms to a range,
+  click selects, double-click zooms to a call, arrows walk the call tree (parent, child, siblings).
+- **Instructions**: zoom in and the lane under each thread header shows the executed code blocks, then
+  every instruction (call / return / jump / branch coloured) with its disassembly. Click one to see the
+  whole block, in execution order.
+- **Details**: duration, self time, JIT tier, module, source line, frame id, call path, callees.
+- **Functions**: calls / self / total / longest call per function; click to highlight every call and jump
+  to the longest one. `/` highlights by name (substring or `/regex/`).
+- **Data quality**: Intel PT decode errors and buffer losses, as ticks on the timeline and as a list.
+- **Agent**: talk to your agent about what you are looking at (below).
+
+Performance: the frame index is organised by zoom level (each call stored once, in the level where it
+becomes one pixel wide), so each frame draws only what is on screen. On a 9-million-call trace, a sweep
+from the whole run (270 ms) down to 10 ns costs 0.8 ms of JavaScript per frame on average (2 ms p95),
+with one WebGL draw call.
+
+### Your agent in the viewer (MCP)
+
+`perfconverter mcp` is an MCP server (stdio); `view` also serves it over HTTP at `/mcp`. Tools:
+
+| tool | what it does |
+|---|---|
+| `open_trace(path)` | build the report if needed, serve the viewer, return its URL for the user |
+| `wait_for_user_message()` | wait for a question typed in the viewer's Agent tab; returns it with the user's view and selection |
+| `get_view()` | what the user is looking at: time range, selected frame or instruction, highlight |
+| `reply(text)` | answer in the Agent tab |
+| `show_frame(frame_id)`, `goto(start, end, tid)` | select / zoom (frame ids and times from SQL work directly) |
+| `highlight(pattern)`, `annotate(start, end, text)` | point at things on the timeline |
+| `sql(query)` | DuckDB over the trace's views (`frames`, `function_profile`, `call_edges`, `branches`, …) |
+
+Claude Code: install the plugin from this repository (MCP server + a skill describing the workflow):
+
+```
+/plugin marketplace add Kuinox/perf_converter
+/plugin install trace-viewer@perf-converter
+```
+
+Other agents: register `perfconverter mcp` as a stdio MCP server, or point them at `http://127.0.0.1:7300/mcp`
+while `perfconverter view` runs. Then ask the agent to open a trace and watch the viewer; type questions
+in the Agent tab.
 
 ## Output tables
 

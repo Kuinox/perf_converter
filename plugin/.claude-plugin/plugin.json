@@ -1,0 +1,7 @@
+{
+  "name": "trace-viewer",
+  "version": "0.1.0",
+  "description": "Record programs (including .NET) with Intel PT, explore the trace together with the user in a web viewer (the agent sees their selection and can navigate, highlight and annotate), and query it with SQL.",
+  "author": { "name": "Kuinox" },
+  "repository": "https://github.com/Kuinox/perf_converter"
+}

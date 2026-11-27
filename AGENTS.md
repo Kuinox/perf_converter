@@ -23,6 +23,10 @@ directory instead; you do not need this code base.
 | `StackFixer` | `StackFrameReconstruction.Run`: rebuilds call stacks from branches → `stack_frames.parquet` (with `parentFrameId`). Also a standalone exe. |
 | `PerfCapture` | builds and runs `perf record`/`perf inject` command lines (`PerfCapturePlanBuilder`, `DotNetPerfMapOptions`). |
 | `PerfToPerfetto` | stack frames → Perfetto trace. |
+| `PerfConverter.Report` | builds the web report from the parquet output: virtual time, frame levels/blocks, branch records, disassembled code blocks (Iced). Format: docs/report-format.md. |
+| `viewer/` | the web viewer, plain ES modules (no build step): `data.js` (range-fetched blocks), `gl.js` (WebGL2 instanced rects), `timeline.js` (culling, drawing, input), `main.js` (panels), `agent.js` (live channel). Copied into every report. |
+| `CLI/Viewer` | `view` (Kestrel: static report + `api/*` + SSE) and the MCP server (`mcp` stdio, `/mcp` HTTP). |
+| `plugin/`, `.claude-plugin/` | Claude Code plugin marketplace: MCP server + `intel-pt-trace` skill. |
 | `CodeSnapshotHook` | net8.0 startup hook loaded into traced .NET apps; snapshots JIT/stub code at exit. |
 | `Plank` (submodule) | Parquet reader/writer. |
 | `*.Tests`, `PerfConverter.E2E.Tests` | unit tests; E2E records real programs with Intel PT (C targets + `Targets/dotnet`). |
@@ -46,6 +50,13 @@ dotnet test PerfConverter.E2E.Tests/PerfConverter.E2E.Tests.csproj --filter Test
 E2E and PerfCapture integration tests need an Intel PT machine; they `Assert.Ignore` otherwise. As non-root,
 Intel PT AUX buffers hit the locked-memory limit ("Permission error mapping pages"): run with a raised
 `ulimit -l` or as root.
+
+## Viewer development
+
+No build step: edit `viewer/`, copy it into a report (`cp -r viewer/* <report>/`) and reload. The viewer exposes
+`window.trace = { data, timeline, agent }` for automation; render cost is in `timeline.stats` and the toolbar.
+Headless checks: Chromium with `--use-angle=swiftshader --enable-unsafe-swiftshader` renders WebGL2.
+Keep per-frame work proportional to what is on screen (no per-frame allocation proportional to the trace).
 
 ## Things that are easy to get wrong
 

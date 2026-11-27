@@ -41,6 +41,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PerfCapture.Tests", "PerfCa
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "CodeSnapshotHook", "CodeSnapshotHook\CodeSnapshotHook.csproj", "{7C1D2E3F-4A5B-4C6D-8E9F-0A1B2C3D4E5F}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PerfConverter.Report", "PerfConverter.Report\PerfConverter.Report.csproj", "{8D2E3F4A-5B6C-4D7E-9F0A-1B2C3D4E5F60}"
+EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "PerfConverter.E2E.Tests", "PerfConverter.E2E.Tests\PerfConverter.E2E.Tests.csproj", "{202571B5-309A-B71D-7FEF-95E2929125DA}"
 EndProject
 Global

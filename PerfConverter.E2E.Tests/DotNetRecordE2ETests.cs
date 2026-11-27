@@ -102,6 +102,18 @@ public sealed partial class IntelPtPipelineE2ETests
                      "\nedges: " + string.Join(", ", edges.OrderBy(static pair => pair.Key).Select(static pair => $"{pair.Key}={pair.Value}"));
         Log(report);
 
+        // Web report: every frame indexed, and the disassembled code matches the trace.
+        var reportDirectory = Path.Combine(work.Path, "report");
+        var reportRun = await RunAsync("dotnet", [tools.CliDll, "report", parquet, "-o", reportDirectory], work.Path, TimeSpan.FromMinutes(10));
+        var manifest = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(Path.Combine(reportDirectory, "data", "manifest.json")))!;
+        var indexedFrames = manifest["threads"]!.AsArray().Sum(static t => t!["frames"]!.GetValue<long>());
+        var blocksWithoutCode = Regex.Match(reportRun.StandardError, @"([\d,]+) blocks without code");
+        Log(reportRun.StandardError);
+        Assert.That(indexedFrames, Is.EqualTo(frames.Count), "every frame is in the report index");
+        Assert.That(File.Exists(Path.Combine(reportDirectory, "index.html")), Is.True, "viewer copied into the report");
+        Assert.That(blocksWithoutCode.Success, Is.True, reportRun.StandardError);
+        Assert.That(long.Parse(blocksWithoutCode.Groups[1].Value.Replace(",", "")), Is.LessThanOrEqualTo(10), "code blocks whose bytes do not match the trace");
+
         Assert.Multiple(() =>
         {
             Assert.That(calls.GetValueOrDefault("E2ETarget::Outer"), Is.EqualTo(200), report);

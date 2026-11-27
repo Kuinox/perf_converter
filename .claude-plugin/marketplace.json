@@ -1,0 +1,11 @@
+{
+  "name": "perf-converter",
+  "owner": { "name": "Kuinox" },
+  "plugins": [
+    {
+      "name": "trace-viewer",
+      "source": "./plugin",
+      "description": "Record programs (including .NET) with Intel PT, explore the trace with the user in a web viewer, and query it with SQL."
+    }
+  ]
+}

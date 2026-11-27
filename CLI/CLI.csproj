@@ -9,13 +9,44 @@
 		<PerfConverterProjectPath>$(MSBuildProjectDirectory)/../PerfConverter/PerfConverter.csproj</PerfConverterProjectPath>
 		<PerfConverterPublishDir>$(MSBuildProjectDirectory)/../PerfConverter/bin/$(Configuration)/$(TargetFramework)/linux-x64/publish/</PerfConverterPublishDir>
 		<PerfConverterSourcePath>$(PerfConverterPublishDir)PerfConverter.so</PerfConverterSourcePath>
+
+		<!-- dotnet tool: 'dotnet tool install -g PerfConverter' gives the 'perfconverter' command (Linux x64). -->
+		<PackAsTool>true</PackAsTool>
+		<ToolCommandName>perfconverter</ToolCommandName>
+		<PackageId>PerfConverter</PackageId>
+		<Version>0.1.0</Version>
+		<Authors>Kuinox</Authors>
+		<Description>Record programs (including .NET JIT code) with Intel PT, convert the trace to Parquet for SQL, and explore it in a fast web viewer with your agent (MCP). Linux x64, Intel CPU, perf.</Description>
+		<PackageProjectUrl>https://github.com/Kuinox/perf_converter</PackageProjectUrl>
+		<RepositoryUrl>https://github.com/Kuinox/perf_converter</RepositoryUrl>
+		<PackageTags>perf;intel-pt;tracing;profiling;dotnet;parquet;duckdb;mcp</PackageTags>
+		<PackageReadmeFile>README.md</PackageReadmeFile>
 	</PropertyGroup>
+
+	<ItemGroup>
+		<None Include="..\README.md" Pack="true" PackagePath="\" />
+	</ItemGroup>
+
+	<!-- The dlfilter is built during the build: add it to the publish list so publish and pack (tool) include it. -->
+	<Target Name="IncludePerfConverterLibrary" AfterTargets="ComputeResolvedFilesToPublishList" DependsOnTargets="PublishPerfConverterBeforeBuild" Condition="'$(OS)' == 'Unix'">
+		<ItemGroup>
+			<ResolvedFileToPublish Include="$(PerfConverterSourcePath)" RelativePath="PerfConverter.so" CopyToPublishDirectory="PreserveNewest" />
+		</ItemGroup>
+	</Target>
+
+	<!-- perf + Intel PT only exist on Linux x64 here: drop the other platforms' native libraries (DuckDB ships all of them). -->
+	<Target Name="TrimForeignNativeAssets" AfterTargets="ComputeResolvedFilesToPublishList">
+		<ItemGroup>
+			<ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="$([System.String]::Copy('%(ResolvedFileToPublish.RelativePath)').Replace('\','/').StartsWith('runtimes/')) And !$([System.String]::Copy('%(ResolvedFileToPublish.RelativePath)').Replace('\','/').StartsWith('runtimes/linux-x64/'))" />
+		</ItemGroup>
+	</Target>
 
 	<ItemGroup>
 		<ProjectReference Include="..\Plank\Plank\Plank.csproj" />
 		<ProjectReference Include="..\Temp.Schema\Temp.Schema.csproj" />
 		<ProjectReference Include="..\StackFixer\StackFixer.csproj" />
 		<ProjectReference Include="..\PerfCapture\PerfCapture.csproj" />
+		<ProjectReference Include="..\PerfConverter.Report\PerfConverter.Report.csproj" />
 		<!-- Loaded into traced .NET processes, not by the CLI itself: only copied next to CLI.dll. -->
 		<ProjectReference Include="..\CodeSnapshotHook\CodeSnapshotHook.csproj" ReferenceOutputAssembly="false" OutputItemType="Content" CopyToOutputDirectory="PreserveNewest" />
 	</ItemGroup>
@@ -40,7 +71,14 @@
 	</Target>
 
 
+	<!-- The web viewer is copied into every report. -->
 	<ItemGroup>
+		<Content Include="..\viewer\**\*" Exclude="..\viewer\node_modules\**" LinkBase="viewer" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<FrameworkReference Include="Microsoft.AspNetCore.App" />
+		<PackageReference Include="DuckDB.NET.Data.Full" Version="1.4.1" />
 		<PackageReference Include="Microsoft.LinuxTracepoints.Decode" Version="0.2.0.24" />
 		<PackageReference Include="Microsoft.Diagnostics.NETCore.Client" Version="0.2.553101" />
 		<PackageReference Include="Microsoft.Diagnostics.Tracing.TraceEvent" Version="3.1.8" />
