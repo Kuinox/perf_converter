@@ -126,7 +126,10 @@ requests also works for browsing without the agent.
 - **Details**: duration, self time, JIT tier, module, source line, frame id, call path, callees.
 - **Functions**: calls / self / total / longest call per function; click to highlight every call and jump
   to the longest one. `/` highlights by name (substring or `/regex/`).
-- **Data quality**: Intel PT decode errors and buffer losses, as ticks on the timeline and as a list.
+- **Data quality**: Intel PT decode errors drawn as the window where the trace is missing (from the last
+  branch decoded before the error to the first one after it, "trace lost 376 ns"), buffer losses, and a list.
+- **Instructions tab**: the instructions the selected thread executed in the visible range, in order and
+  grouped by function (every instruction when zoomed in, loops collapsed otherwise); click one to jump there.
 - **Agent**: talk to your agent about what you are looking at (below).
 
 Performance: the frame index is organised by zoom level (each call stored once, in the level where it

@@ -31,6 +31,7 @@
       <nav class="tabs">
         <button data-tab="details" class="active">Details</button>
         <button data-tab="functions">Functions</button>
+        <button data-tab="instructions">Instructions</button>
         <button data-tab="markers">Data quality</button>
         <button data-tab="agent" id="agent-tab">Agent</button>
       </nav>
@@ -41,6 +42,7 @@
           <th data-sort="name">Function</th><th data-sort="calls" class="num">Calls</th><th data-sort="self" class="num">Self</th><th data-sort="incl" class="num">Total</th><th data-sort="max" class="num">Max</th>
         </tr></thead><tbody></tbody></table></div>
       </div>
+      <div class="tab-body hidden" id="tab-instructions"><p class="muted">The instructions executed by the selected thread in the visible range.</p></div>
       <div class="tab-body hidden" id="tab-markers"></div>
       <div class="tab-body hidden" id="tab-agent">
         <div id="agent-status" class="muted"></div>
@@ -66,7 +68,7 @@
       <tr><td>/</td><td>Highlight functions by name</td></tr>
       <tr><td>Time / Instructions</td><td>X axis: time, or instructions executed by each thread (exact)</td></tr>
     </table>
-    <p class="muted">The thin lane under each thread header shows when it was not running its own code: <span style="color:#e650e6">interrupts / faults</span>, <span style="color:#eb4646">system calls</span>, off CPU <span style="color:#969ca8">preempted</span> or <span style="color:#4e628c">blocked</span> (off-CPU time also shades the frames).</p>
+    <p class="muted">The thin lane under each thread header shows when it was not running its own code: <span style="color:#e650e6">interrupts / faults</span>, <span style="color:#e8ac3c">system calls</span>, <span style="color:#ff2828">trace lost (decode error)</span>, off CPU <span style="color:#969ca8">preempted</span> or <span style="color:#4e628c">blocked</span> (off-CPU time also shades the frames).</p>
     <p class="muted">Zoom in far enough and the lane under each thread header shows the executed code blocks, then every instruction with its disassembly. Times between Intel PT timing packets are interpolated.</p>
   </div>
   <script type="module" src="js/main.js"></script>

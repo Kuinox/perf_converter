@@ -30,7 +30,7 @@ async function main() {
       $('#stats').textContent = `${span} · ${s.rects.toLocaleString()} rects in ${s.buildMs.toFixed(1)} ms`;
     },
     onAxisChanged: axis => { for (const b of document.querySelectorAll('[data-axis]')) b.classList.toggle('active', b.dataset.axis === axis); },
-    onViewChanged: () => { agent?.viewChanged(); scheduleHash(); },
+    onViewChanged: () => { agent?.viewChanged(); scheduleHash(); scheduleInstructionStream(); },
     onEscape: () => { $('#search').value = ''; $('#search-count').textContent = ''; },
   });
   restoreHash() || timeline.fitAll();
@@ -61,6 +61,7 @@ function setupTabs() {
 }
 
 function selectTab(name) {
+  if (name === 'instructions') setTimeout(renderInstructionStream, 0);
   for (const button of document.querySelectorAll('.tabs button')) {
     button.classList.toggle('active', button.dataset.tab === name);
     if (button.dataset.tab === name) button.classList.remove('notify');
@@ -188,6 +189,9 @@ function showDetails(entry) {
   el.querySelectorAll('[data-child]').forEach(li => li.onclick = () => { const g = byName.get(Number(li.dataset.child)); timeline.select(g.first); timeline.zoomToEntry(g.first); timeline.scrollToTrack(g.first.tid, g.first.depth); });
   el.querySelector('[data-act=zoom]').onclick = () => timeline.zoomToEntry(entry);
   el.querySelector('[data-act=code]')?.addEventListener('click', () => showExecuted(entry));
+  // Small frames: show their instruction stream right away.
+  if (entry.branchCount && entry.branchCount <= 20000) showExecuted(entry);
+  scheduleInstructionStream();
   el.querySelector('[data-act=highlight]').onclick = () => { $('#search').value = shortName(name); highlightPattern(shortName(name)); };
   el.querySelector('[data-act=sql]').onclick = () => navigator.clipboard?.writeText(`SELECT * FROM frames WHERE frame_id = ${entry.frameId};`).catch(() => prompt("SQL", `SELECT * FROM frames WHERE frame_id = ${entry.frameId};`));
   el.querySelector('[data-act=ask]').onclick = () => { selectTab('agent'); $('#agent-input').value = `About ${shortName(name)} (frame ${entry.frameId}): `; $('#agent-input').focus(); };
@@ -211,6 +215,7 @@ function showInstructionDetails(entry) {
 }
 
 const STATE_TEXT = {
+  lost: ['Trace lost (decode error)', 'Intel PT decoding failed here and resumed at the next sync point: branches, calls and instructions in this window are missing. The window spans from the last branch decoded before the error to the first one after it.'],
   interrupt: ['Interrupt / fault', 'The user-space trace stopped asynchronously: a hardware interrupt, timer tick or page fault was handled by the kernel, then the thread resumed where it was.'],
   syscall: ['System call', 'The thread called into the kernel; user-space tracing pauses until the call returns.'],
   kernel: ['In the kernel', 'The user-space trace stopped and resumed (kernel entry of an unknown kind).'],
@@ -231,7 +236,8 @@ function showCpuStateDetails(entry) {
       <dt>Start</dt><dd>${(entry.start / 1e6).toFixed(6)} ms</dd>
       <dt>Thread</dt><dd>${escapeHtml(entry.track.thread.name)} ${entry.tid}</dd>
       ${entry.cpu !== null && entry.cpu !== undefined ? `<dt>CPU</dt><dd>${entry.cpu}</dd>` : ''}
-      <dt>On this thread</dt><dd>${same.length.toLocaleString()} × ${escapeHtml(title.toLowerCase())}, ${formatDuration(total)} in total</dd>
+      ${entry.kind === 'lost' ? `<dt>Lost</dt><dd>${formatDuration(entry.lostNs)} of trace (perf clock)</dd><dt>Error</dt><dd>${entry.code}: ${escapeHtml(entry.message)}</dd><dt>At</dt><dd class="mono">${escapeHtml(entry.ip)}</dd>`
+        : `<dt>On this thread</dt><dd>${same.length.toLocaleString()} × ${escapeHtml(title.toLowerCase())}, ${formatDuration(total)} in total</dd>`}
     </dl>
     <div class="actions"><button data-act="zoom">Zoom (F)</button></div>`;
   $('#tab-details [data-act=zoom]').onclick = () => timeline.zoomToEntry(entry);
@@ -295,6 +301,90 @@ async function showExecuted(entry) {
   };
 }
 
+// ----- instruction stream (follows the timeline) -----
+
+let streamTimer, streamGeneration = 0;
+function scheduleInstructionStream() {
+  if (document.querySelector('#tab-instructions').classList.contains('hidden')) return;
+  clearTimeout(streamTimer);
+  streamTimer = setTimeout(renderInstructionStream, 180);
+}
+
+/**
+ * Lists the instructions the focus thread (the selection's, else the first one) executed in the visible range:
+ * every instruction when there are few enough, else blocks with loops collapsed.
+ */
+async function renderInstructionStream() {
+  const box = $('#tab-instructions');
+  const generation = ++streamGeneration;
+  const thread = timeline.focusThread();
+  if (!thread?.branchFile) { box.innerHTML = '<p class="muted">This thread has no branch data.</p>'; return; }
+  const chunks = thread.branchChunks;
+  const key = timeline.axis === 'time' ? 1 : 2;
+  let first = Math.max(0, upperBound(chunks, timeline.t0, e => e[key]) - 1);
+  let last = first;
+  while (last + 1 < chunks.length && chunks[last + 1][key] <= timeline.t1) last++;
+  if (last - first > 24) {
+    box.innerHTML = `<p class="muted">Thread ${thread.tid}: ${((last - first) * thread.branchChunkSize).toLocaleString()}+ branches in view. Zoom in to list the executed instructions.</p>`;
+    return;
+  }
+  data.loadCode();
+  await data.codePromise;
+  const code = data.code;
+  if (!code || generation !== streamGeneration) return;
+  const branches = [];
+  for (let c = first; c <= last; c++) {
+    const chunk = await data.branchChunkAsync(thread, c);
+    if (generation !== streamGeneration) return;
+    const positions = data.chunkInstructions(thread, c, chunk);
+    for (let i = 0; i < chunk.count; i++) {
+      const a = key === 1 ? chunk.f64[i * 2] : positions[i];
+      const b = key === 1 ? (i + 1 < chunk.count ? chunk.f64[(i + 1) * 2] : a) : positions[i + 1];
+      if (b < timeline.t0 || a > timeline.t1) continue;
+      branches.push({ index: chunk.firstIndex + i, block: chunk.u32[i * 4 + 2], time: chunk.f64[i * 2], instruction: positions[i] });
+    }
+  }
+  const total = branches.reduce((n, b) => n + (b.block ? code.count(b.block) : 1), 0);
+  const nameOf = block => (block ? shortName(data.names[code.name(block)]) : 'unknown code');
+  const header = `<p class="muted">Thread ${escapeHtml(thread.name)} ${thread.tid} · ${total.toLocaleString()} instructions in ${branches.length.toLocaleString()} blocks in view${timeline.selection ? '' : ' (select a frame to follow another thread)'}.</p>`;
+  if (total <= 4000) {
+    // Every instruction, in execution order, grouped by function.
+    const rows = [];
+    let previous = null;
+    for (const b of branches) {
+      const name = nameOf(b.block);
+      if (name !== previous) { rows.push(`<div class="stream-fn" title="${escapeHtml(name)}">${escapeHtml(name)}</div>`); previous = name; }
+      if (!b.block) { rows.push('<div class="stream-row muted">  (code not available)</div>'); continue; }
+      const f = code.first(b.block), n = code.count(b.block), base = code.address(b.block);
+      for (let k = 0; k < n; k++) {
+        const kind = code.insnU8[(f + k) * 8 + 3];
+        rows.push(`<div class="stream-row k${kind}" data-branch="${b.index}" data-time="${b.time}" data-insn="${b.instruction + k}"><span class="addr">${(base + code.insnU16[(f + k) * 4]).toString(16)}</span>${escapeHtml(code.text[code.insnU32[(f + k) * 2 + 1]])}</div>`);
+      }
+    }
+    box.innerHTML = header + `<div class="stream mono">${rows.join('')}</div>`;
+    box.querySelector('.stream').onclick = e => {
+      const row = e.target.closest('.stream-row[data-branch]');
+      if (!row) return;
+      const at = timeline.axis === 'time' ? Number(row.dataset.time) : Number(row.dataset.insn);
+      const span = timeline.t1 - timeline.t0;
+      timeline.setView(at - span / 8, at + span / 8, true);
+    };
+    return;
+  }
+  const runs = collapseLoops(Uint32Array.from(branches, b => b.block));
+  box.innerHTML = header + `<p class="muted">Too many to list one by one: blocks between branches, loops collapsed (zoom in for every instruction).</p><ul class="list">${runs.slice(0, 2000).map(r => {
+    const per = r.pattern.reduce((n, block) => n + (block ? code.count(block) : 1), 0);
+    const names = [...new Set(r.pattern.map(nameOf))];
+    return `<li><span class="n">${r.repeat > 1 ? `<b>×${r.repeat.toLocaleString()}</b> ` : ''}${escapeHtml(r.pattern.length > 1 ? `loop: ${names.join(' → ')}` : names[0])}</span><span class="d">${per} insn${r.repeat > 1 ? '/iter' : ''}</span></li>`;
+  }).join('')}</ul>`;
+}
+
+function upperBound(array, value, key) {
+  let lo = 0, hi = array.length;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (key(array[mid]) <= value) lo = mid + 1; else hi = mid; }
+  return lo;
+}
+
 /** Greedy run-length encoding of a block sequence, detecting repeated patterns of up to 8 blocks (loop bodies). */
 function collapseLoops(blocks) {
   const runs = [];
@@ -354,11 +444,11 @@ function setupMarkers() {
        ${losses.length ? `<span class="badge warn">${losses.length.toLocaleString()} buffer losses</span>` : '<span class="badge ok">no buffer loss</span>'}</p>
     <p class="muted">A decode error means Intel PT decoding lost the trace until it resynchronised (usually microseconds): calls in that window are missing. A buffer loss means the trace buffer overflowed. Both are drawn as red / orange ticks on the thread headers.</p>
     ${byMessage.size ? `<h3>By kind</h3><ul class="list">${[...byMessage].map(([k, v]) => `<li><span class="n">${escapeHtml(k)}</span><span class="d">${v}</span></li>`).join('')}</ul>` : ''}
-    ${errors.length ? `<h3>Decode errors</h3><ul class="list" id="error-list">${errors.slice(0, 500).map((e, i) => `<li data-i="${i}"><span class="n mono">${(e[1] / 1e6).toFixed(6)} ms · tid ${e[0]} · ${escapeHtml(e[4])}</span><span class="d">${e[2]}</span></li>`).join('')}</ul>` : ''}
+    ${errors.length ? `<h3>Decode errors</h3><ul class="list" id="error-list">${errors.slice(0, 500).map((e, i) => `<li data-i="${i}"><span class="n mono">${(e[1] / 1e6).toFixed(6)} ms · tid ${e[0]} · ${escapeHtml(e[4])}</span><span class="d">lost ${formatDuration(e[6] ?? 0)} · ${e[2]}</span></li>`).join('')}</ul>` : ''}
     ${losses.length ? `<h3>Buffer losses</h3><ul class="list" id="loss-list">${losses.slice(0, 500).map((e, i) => `<li data-i="${i}"><span class="n mono">${(e[1] / 1e6).toFixed(6)} ms · tid ${e[0]} · cpu ${e[2]}</span></li>`).join('')}</ul>` : ''}
     <h3>About times</h3>
     <p class="muted">Intel PT only timestamps every few hundred nanoseconds unless recorded with --cycle-accurate. The viewer spreads the branches between two timing updates evenly over that interval (weighted by instruction count), so sub-microsecond durations are estimates; ordering is exact.</p>`;
-  $('#error-list')?.addEventListener('click', e => { const li = e.target.closest('li'); if (!li) return; const m = errors[Number(li.dataset.i)]; timeline.zoomToTime(m[1] - 2000, m[1] + 2000, m[0]); });
+  $('#error-list')?.addEventListener('click', e => { const li = e.target.closest('li'); if (!li) return; const m = errors[Number(li.dataset.i)]; const end = m[5] ?? m[1]; const pad = Math.max(2000, (end - m[1]) * 2); timeline.zoomToTime(m[1] - pad, end + pad, m[0]); });
   $('#loss-list')?.addEventListener('click', e => { const li = e.target.closest('li'); if (!li) return; const m = losses[Number(li.dataset.i)]; timeline.zoomToTime(m[1] - 20000, m[1] + 20000, m[0]); });
 }
 

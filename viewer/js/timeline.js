@@ -24,9 +24,10 @@ const COLORS = {
 };
 // CPU lane: why the thread was not running its own user code.
 export const STATE_COLORS = {
-  interrupt: pack(230, 80, 230), syscall: pack(235, 70, 70), kernel: pack(240, 150, 60),
-  preempted: pack(150, 156, 168), blocked: pack(78, 98, 140),
+  interrupt: pack(230, 80, 230), syscall: pack(232, 172, 60), kernel: pack(190, 130, 80),
+  preempted: pack(150, 156, 168), blocked: pack(78, 98, 140), lost: pack(255, 40, 40),
 };
+const LOST_SHADE = pack(255, 40, 40, 46);
 const OFF_CPU = new Set(['preempted', 'blocked']);
 
 function pack(r, g, b, a = 255) { return ((a << 24) | (b << 16) | (g << 8) | r) >>> 0; }
@@ -308,6 +309,7 @@ export class Timeline {
       r.push(0, stateTop, W, STATE + LANE, COLORS.lane);
       this.drawCpuStates(track, stateTop, rowsTop, labels);
       if (thread.branchFile && nsEq < LANE_MAX_NS_PER_PX) this.drawInstructionLane(track, laneTop, labels);
+      else if (thread.branchFile) labels.push({ x: 4, y: laneTop + 1, w: 600, text: 'executed code: zoom in (wheel / W) to see blocks, then every instruction · Instructions tab lists them', hint: true });
 
       const firstRow = Math.max(0, Math.floor((RULER - rowsTop) / ROW));
       const lastRow = Math.min(thread.maxDepth, Math.floor((H - rowsTop) / ROW));
@@ -492,7 +494,7 @@ export class Timeline {
         if (space > 0 && space <= maxChars) text = text.slice(0, space);
       }
       if (text.length > maxChars) text = text.slice(0, Math.max(1, maxChars - 1)) + '…';
-      ctx.fillStyle = label.annotation ? '#9fe3ff' : label.dim ? 'rgba(255,255,255,0.35)' : label.mono ? '#e8ecf2' : '#101214';
+      ctx.fillStyle = label.annotation ? '#9fe3ff' : label.hint ? 'rgba(160,170,185,0.55)' : label.dim ? 'rgba(255,255,255,0.35)' : label.mono ? '#e8ecf2' : '#101214';
       ctx.font = label.mono ? '10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' : '11px ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif';
       ctx.fillText(text, label.x + 3, label.y + (ROW - 1) / 2);
     }
@@ -516,11 +518,11 @@ export class Timeline {
     const nsPerPx = this.nsPerPx();
     ctx.font = '10.5px ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif';
     ctx.textBaseline = 'middle';
-    // Space ticks by the width of their labels so they never overlap.
-    let step = niceStep(nsPerPx * 90);
+    // Space ticks by the width of their labels so they never overlap (round the step up, never down).
+    const ceilStep = rough => { const p = 10 ** Math.floor(Math.log10(rough)); return [1, 2, 5, 10].map(m => m * p).find(v => v >= rough); };
+    let step = ceilStep(nsPerPx * 90);
     for (let i = 0; i < 4; i++) {
-      const width = ctx.measureText(this.formatAxis(this.t1, step)).width + 28;
-      const needed = niceStep(nsPerPx * width);
+      const needed = ceilStep(nsPerPx * (ctx.measureText(this.formatAxis(this.t1, step)).width + 24));
       if (needed <= step) break;
       step = needed;
     }
@@ -544,11 +546,21 @@ export class Timeline {
 
   /** The CPU lane (interrupts, syscalls, off-CPU) and a shade over the frames while the thread was off the CPU. */
   drawCpuStates(track, stateTop, rowsTop, labels) {
-    const states = this.data.cpuStates.get(track.thread.tid);
-    if (!states) return;
     const nsPerPx = this.nsPerPx();
     const instructionsAxis = this.axis === 'instructions';
     const rowsHeight = (track.thread.maxDepth + 1) * ROW;
+    // Decode errors: the window where the trace is missing (last branch before the error .. first branch after).
+    for (const e of this.data.decodeErrors.get(track.thread.tid) ?? []) {
+      const a = instructionsAxis ? (e[7] ?? 0) : e[1], b = instructionsAxis ? (e[7] ?? 0) : (e[5] ?? e[1]);
+      if (b < this.t0 || a > this.t1) continue;
+      let x = (a - this.t0) / nsPerPx, w = (b - a) / nsPerPx;
+      if (w < 3) { x -= 1.5; w = 3; }
+      this.renderer.push(x, stateTop, w, STATE, STATE_COLORS.lost);
+      this.renderer.push(x, rowsTop, w, rowsHeight, LOST_SHADE);
+      if (w > 110) labels.push({ x, y: stateTop - 5, w, text: `trace lost ${formatDuration(e[6] ?? (b - a))}`, mono: true });
+    }
+    const states = this.data.cpuStates.get(track.thread.tid);
+    if (!states) return;
     let lastPixel = -Infinity;
     // States are sorted by start time; on the instruction axis their position is the instruction they interrupt.
     let i = instructionsAxis ? 0 : Math.max(0, upperBound(states, this.t0 - 1e7, s => s[1]) - 1);
@@ -603,9 +615,15 @@ export class Timeline {
   hitCpuState(track, x) {
     const states = this.data.cpuStates.get(track.thread.tid);
     const t = this.t0 + x * this.nsPerPx();
-    if (!states) return { track, time: t };
     const slack = 3 * this.nsPerPx();
     const instructionsAxis = this.axis === 'instructions';
+    for (const e of this.data.decodeErrors.get(track.thread.tid) ?? []) {
+      const a = instructionsAxis ? e[7] : e[1], b = instructionsAxis ? e[7] : (e[5] ?? e[1]);
+      if (t >= a - slack && t <= b + slack) {
+        return { cpuState: true, track, tid: track.thread.tid, kind: 'lost', start: e[1], end: e[5] ?? e[1], lostNs: e[6], code: e[2], message: e[3], ip: e[4], instruction: e[7] };
+      }
+    }
+    if (!states) return { track, time: t };
     let best = null, bestDistance = Infinity;
     for (const s of states) {
       const a = instructionsAxis ? s[5] : s[1], b = instructionsAxis ? s[5] : s[2];

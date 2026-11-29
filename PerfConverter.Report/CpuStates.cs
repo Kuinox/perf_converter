@@ -59,8 +59,33 @@ sealed class RawMarkers
     {
         double Map(ulong raw) => branches is { Count: > 0 } ? branches.MapRawTime(raw, origin).Time : raw - (double)origin;
         if (_errors.TryGetValue(tid, out var threadErrors))
+        {
             foreach (var (time, code, message, ip) in threadErrors)
-                errors.Add(new JsonArray(tid, Map(time), code, message, $"0x{ip:x}"));
+            {
+                // The trace is missing from the last branch decoded before the error to the first branch decoded
+                // after it (the decoder resynchronises at the next PSB packet).
+                double start = time - (double)origin, end = start, lostNs = 0, instruction = 0;
+                if (branches is { Count: > 0 })
+                {
+                    var (mapped, last) = branches.MapRawTime(time, origin);
+                    start = last >= 0 ? branches.VirtualTime[last] : mapped;
+                    var next = last + 1;
+                    if (next < branches.Count)
+                    {
+                        end = branches.VirtualTime[next];
+                        lostNs = branches.Time[next] - (double)(last >= 0 ? branches.Time[last] : time);
+                        instruction = branches.InstructionBefore.Length > next ? branches.InstructionBefore[next] : 0;
+                    }
+                    else
+                    {
+                        end = Math.Max(start, mapped);
+                    }
+                }
+
+                // [tid, start, code, message, ip, end, lost ns (raw clock), instruction position where decoding resumed]
+                errors.Add(new JsonArray(tid, start, code, message, $"0x{ip:x}", end, lostNs, instruction));
+            }
+        }
         if (_losses.TryGetValue(tid, out var threadLosses))
             foreach (var (time, cpu) in threadLosses)
                 losses.Add(new JsonArray(tid, Map(time), cpu));

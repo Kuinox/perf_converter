@@ -157,6 +157,12 @@ export class ReportData {
       this.cpuStates.get(tid).push(state);
     }
     for (const list of this.cpuStates.values()) list.sort((a, b) => a[1] - b[1]);
+    // Decode errors by thread: [tid, start, code, message, ip, end, lostNs, instruction].
+    this.decodeErrors = new Map();
+    for (const e of markers.decodeErrors ?? []) {
+      if (!this.decodeErrors.has(e[0])) this.decodeErrors.set(e[0], []);
+      this.decodeErrors.get(e[0]).push(e);
+    }
   }
 
   async json(file) {

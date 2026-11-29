@@ -75,6 +75,13 @@ Instruction positions are prefix sums of the instruction counts of the code bloc
 (1 for a block without code), so they are exact where the trace has no decode error. The viewer's
 instruction axis places frames on them; frames inside a level stay sorted on both axes.
 
+## Decode errors
+
+`markers.json` → `decodeErrors`: `[tid, start, code, message, ip, end, lostNs, instruction]`. The trace is
+missing from `start` (the last branch decoded before the error) to `end` (the first branch decoded after it,
+where the decoder resynchronised at the next PSB). `lostNs` is that gap on the raw perf clock;
+`instruction` is the instruction position where decoding resumed.
+
 ## CPU states
 
 `markers.json` → `cpuStates`: `[tid, start, end, kind, cpu, instruction]` where `kind` is
@@ -100,9 +107,13 @@ instruction position where the thread stopped.
 | 14 | u16 | reserved |
 
 Between two taken branches the CPU executes straight-line code: from the target of branch *i* to the source
-of branch *i+1*. That range is disassembled (Iced) from the DSO or jitted image file at the DSO-relative
-address perf reports, which is a file offset. A block is kept only if the last decoded instruction starts
-exactly at the next branch's source, i.e. the bytes match the trace.
+of branch *i+1*. Intel PT does not record instructions: perf rebuilds them by walking the code bytes of the
+binaries, and so does the report, from the same files (the DSO or jitted image, at the DSO-relative address
+perf reports, which is a file offset), with the Iced decoder for the instruction text. A block is kept only if
+the last decoded instruction starts exactly at the next branch's source. The .NET E2E test checks that the
+reconstructed stream is identical (address and length of every instruction) to perf's own instruction trace
+(`perf script --itrace=i1i`) over a sample call; perf alone can only print raw bytes unless it is built with
+capstone or given XED.
 
 - `code.blocks.bin`: 24 bytes per block: u64 address, u32 first instruction, u32 instruction count, u32 name id, u32 module id.
 - `code.insns.bin`: 8 bytes per instruction: u16 offset in block, u8 length, u8 kind (0 other, 1 call, 2 return, 3 jump, 4 conditional, 5 interrupt), u32 text id.

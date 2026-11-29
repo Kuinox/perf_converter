@@ -81,3 +81,11 @@ pre.code .current { background: #3b4a63; display: block; }
 .segmented button:disabled { opacity: .4; cursor: default; }
 label.check { display: inline-flex; gap: 4px; align-items: center; font-size: 12px; }
 .list.executed li { font-size: 12px; }
+
+.stream { font-size: 11.5px; line-height: 1.45; }
+.stream-fn { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 6px; color: var(--accent); font-family: ui-sans-serif, system-ui, sans-serif; font-size: 12px; position: sticky; top: -10px; background: var(--panel); }
+.stream-row { white-space: pre; cursor: pointer; padding-left: 4px; border-left: 3px solid transparent; }
+.stream-row:hover { background: var(--panel2); }
+.stream-row .addr { color: var(--muted); display: inline-block; width: 13ch; }
+.stream-row.k1 { border-left-color: #3fb860; } .stream-row.k2 { border-left-color: #e05252; }
+.stream-row.k3 { border-left-color: #a46fd8; } .stream-row.k4 { border-left-color: #e0b030; }
