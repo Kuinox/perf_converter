@@ -112,6 +112,14 @@ requests also works for browsing without the agent.
 - **Timeline**: one flame chart per thread; colour = function (managed code warm, native cool, runtime
   stubs grey). Wheel / W S zoom around the cursor, drag / A D pan, Shift+drag zooms to a range,
   click selects, double-click zooms to a call, arrows walk the call tree (parent, child, siblings).
+- **CPU lane**: under each thread header, when the thread was not running its own code: interrupts and
+  faults, system calls, and off-CPU time (preempted or blocked, from context switches), which also
+  shades the frames.
+- **Instruction counts**: every frame has its exact executed instruction count (total and self; cycles and
+  IPC when recorded with `--cycle-accurate`), on its label and in its details. "Executed instructions"
+  lists the frame's instruction stream with loops collapsed (`×2000 Leaf …`), and each block's disassembly.
+- **Instruction axis**: switch the x axis from time to instructions executed. Positions are exact (no
+  interpolation between timing packets); each thread is placed on its own instruction count.
 - **Instructions**: zoom in and the lane under each thread header shows the executed code blocks, then
   every instruction (call / return / jump / branch coloured) with its disassembly. Click one to see the
   whole block, in execution order.

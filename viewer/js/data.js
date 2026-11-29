@@ -8,13 +8,37 @@ export const REASONS = ['call', 'trace_resume', 'return', 'trace_end', 'aux_loss
 
 /** A parsed block of frame records, zero-copy typed-array views over the fetched bytes. */
 export class FrameBlock {
-  constructor(buffer, count, level) {
+  constructor(buffer, count, level, stats) {
     this.count = count;
     this.level = level;
     this.f64 = new Float64Array(buffer);   // [i*4] start, [i*4+1] duration
     this.u32 = new Uint32Array(buffer);    // [i*8+4] name, [i*8+5] frameId, [i*8+6] location
     this.u16 = new Uint16Array(buffer);    // [i*16+14] depth
     this.u8 = new Uint8Array(buffer);      // [i*32+30] flags, [i*32+31] reasons
+    // Stats (same order): [i*4] first instruction, [i*4+1] instructions; f32 [i*8+4] self instructions, [i*8+5] cycles;
+    // u32 [i*8+6] first branch, [i*8+7] branch count.
+    this.s64 = stats ? new Float64Array(stats) : null;
+    this.s32 = stats ? new Float32Array(stats) : null;
+    this.su32 = stats ? new Uint32Array(stats) : null;
+    // Longest frame of the block, per axis, for exact culling of frames that start before the view.
+    let maxTime = 0, maxInstructions = 0;
+    for (let i = 0; i < count; i++) {
+      if (this.f64[i * 4 + 1] > maxTime) maxTime = this.f64[i * 4 + 1];
+      if (this.s64 && this.s64[i * 4 + 1] > maxInstructions) maxInstructions = this.s64[i * 4 + 1];
+    }
+    this.maxDuration = [maxTime, maxInstructions];
+  }
+  instructionStart(i) { return this.s64 ? this.s64[i * 4] : 0; }
+  instructions(i) { return this.s64 ? this.s64[i * 4 + 1] : 0; }
+  selfInstructions(i) { return this.s32 ? this.s32[i * 8 + 4] : 0; }
+  cycles(i) { return this.s32 ? this.s32[i * 8 + 5] : 0; }
+  firstBranch(i) { return this.su32 ? this.su32[i * 8 + 6] : 0; }
+  branchCount(i) { return this.su32 ? this.su32[i * 8 + 7] : 0; }
+  /** First record whose instruction start is >= x (same order as start time). */
+  lowerBoundInstruction(x) {
+    let lo = 0, hi = this.count;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (this.s64[mid * 4] < x) lo = mid + 1; else hi = mid; }
+    return lo;
   }
   start(i) { return this.f64[i * 4]; }
   duration(i) { return this.f64[i * 4 + 1]; }
@@ -115,8 +139,8 @@ export class ReportData {
     this.markers = markers;
     this.threads = manifest.threads.map((t, index) => {
       const levels = [];
-      for (const [level, offset, count, start, maxEnd] of t.blocks) {
-        (levels[level] ??= []).push({ level, offset, count, start, maxEnd, key: `${t.tid}:f:${offset}` });
+      for (const [level, offset, count, start, maxEnd, instructionStart = 0, instructionMaxEnd = 0] of t.blocks) {
+        (levels[level] ??= []).push({ level, offset, count, start, maxEnd, instructionStart, instructionMaxEnd, key: `${t.tid}:f:${offset}` });
       }
       // Longest possible frame of a level (level 0 holds everything longer).
       const maxDuration = levels.map((_, l) => l === 0 ? Infinity : 2 * t.levelZeroSpan / (manifest.pixelsPerSpan * 2 ** l));
@@ -124,6 +148,15 @@ export class ReportData {
     });
     this.start = Math.min(...this.threads.map(t => t.start));
     this.end = Math.max(...this.threads.map(t => t.end));
+    this.maxInstructions = Math.max(0, ...this.threads.map(t => t.instructions ?? 0));
+    // CPU states (interrupts, syscalls, off-CPU) by thread, sorted by start.
+    this.cpuStates = new Map();
+    for (const state of markers.cpuStates ?? []) {
+      const [tid] = state;
+      if (!this.cpuStates.has(tid)) this.cpuStates.set(tid, []);
+      this.cpuStates.get(tid).push(state);
+    }
+    for (const list of this.cpuStates.values()) list.sort((a, b) => a[1] - b[1]);
   }
 
   async json(file) {
@@ -138,11 +171,15 @@ export class ReportData {
     if (entry) return entry.value ?? null;
     const pending = { pending: true, value: null };
     this.cache.set(block.key, pending, 0);
-    this.fetcher.get(thread.frameFile, block.offset, block.count * FRAME_RECORD).then(buffer => {
+    const length = block.count * FRAME_RECORD;
+    Promise.all([
+      this.fetcher.get(thread.frameFile, block.offset, length),
+      thread.statsFile ? this.fetcher.get(thread.statsFile, block.offset, length) : Promise.resolve(null),
+    ]).then(([buffer, stats]) => {
       pending.pending = false;
-      pending.value = new FrameBlock(buffer, block.count, block.level);
+      pending.value = new FrameBlock(buffer, block.count, block.level, stats);
       this.cache.map.delete(block.key);
-      this.cache.set(block.key, pending, buffer.byteLength);
+      this.cache.set(block.key, pending, buffer.byteLength * (stats ? 2 : 1));
       this.onLoaded();
     }).catch(error => { console.error(error); pending.pending = false; });
     return null;
@@ -165,6 +202,37 @@ export class ReportData {
       this.onLoaded();
     }).catch(error => { console.error(error); pending.pending = false; });
     return null;
+  }
+
+  /** Promise of a branch chunk (for listings that need a whole range, not just what is on screen). */
+  branchChunkAsync(thread, chunkIndex) {
+    const loaded = this.branchChunk(thread, chunkIndex);
+    if (loaded) return Promise.resolve(loaded);
+    return new Promise((resolve, reject) => {
+      let tries = 0;
+      const poll = () => {
+        const chunk = this.cache.get(`${thread.tid}:b:${chunkIndex}`)?.value;
+        if (chunk) resolve(chunk);
+        else if (tries++ > 600) reject(new Error('branch chunk did not load'));
+        else setTimeout(poll, 20);
+      };
+      poll();
+    });
+  }
+
+  /** Instruction position of each branch of a chunk (needs the code tables for block sizes). */
+  chunkInstructions(thread, chunkIndex, chunk) {
+    if (chunk.instructions) return chunk.instructions;
+    const code = this.code;
+    if (!code) return null;
+    const positions = new Float64Array(chunk.count + 1);
+    positions[0] = thread.branchChunks[chunkIndex][2] ?? 0;
+    for (let i = 0; i < chunk.count; i++) {
+      const block = chunk.u32[i * 4 + 2];
+      positions[i + 1] = positions[i] + Math.max(1, block ? code.count(block) : 1);
+    }
+    chunk.instructions = positions;
+    return positions;
   }
 
   /** Disassembly tables, loaded on first use (instruction-level zoom). */

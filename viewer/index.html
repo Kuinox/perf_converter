@@ -12,6 +12,10 @@
     <input id="search" type="search" placeholder="Highlight functions…  ( / )" autocomplete="off" spellcheck="false">
     <span id="search-count" class="muted"></span>
     <div class="spacer"></div>
+    <div class="segmented" title="X axis: time, or instructions executed by each thread (exact, no timestamp interpolation)">
+      <button data-axis="time" class="active">Time</button><button data-axis="instructions">Instructions</button>
+    </div>
+    <label class="muted check"><input id="show-counts" type="checkbox" checked> insn counts</label>
     <button id="fit" title="Show everything (0)">Fit</button>
     <button id="help-button" title="Keyboard and mouse">?</button>
     <span id="stats" class="muted mono"></span>
@@ -60,7 +64,9 @@
       <tr><td>Arrows</td><td>Parent, child, previous, next call</td></tr>
       <tr><td>F / 0 / Esc</td><td>Zoom to selection / fit all / clear</td></tr>
       <tr><td>/</td><td>Highlight functions by name</td></tr>
+      <tr><td>Time / Instructions</td><td>X axis: time, or instructions executed by each thread (exact)</td></tr>
     </table>
+    <p class="muted">The thin lane under each thread header shows when it was not running its own code: <span style="color:#e650e6">interrupts / faults</span>, <span style="color:#eb4646">system calls</span>, off CPU <span style="color:#969ca8">preempted</span> or <span style="color:#4e628c">blocked</span> (off-CPU time also shades the frames).</p>
     <p class="muted">Zoom in far enough and the lane under each thread header shows the executed code blocks, then every instruction with its disassembly. Times between Intel PT timing packets are interpolated.</p>
   </div>
   <script type="module" src="js/main.js"></script>

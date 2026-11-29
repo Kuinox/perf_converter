@@ -80,6 +80,18 @@ internal class Program
         if (exitCode != 0 || settings.DryRun)
             return exitCode;
 
+        try
+        {
+            var switches = SwitchEventWriter.Write(Path.GetFullPath(inputPath), settings.Output.FullName);
+            Console.Error.WriteLine(switches > 0
+                ? $"Context switches: {switches:N0} ({SwitchEventWriter.FileName})"
+                : "No context switch events in this recording (record with --switch-events to see off-CPU time).");
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"warning: could not extract context switches: {ex.Message}");
+        }
+
         if (settings.ReconstructStacks)
         {
             Console.Error.WriteLine("Reconstructing call stacks...");

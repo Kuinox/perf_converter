@@ -26,9 +26,10 @@ public sealed class ParquetTracePersistence(TraceSampleRowSchema.PipelineWriter 
         row.Time = sample.Time;
         row.Cpu = (uint)sample.Cpu;
         row.Flags = sample.Flags;
-        row.Ip = ip.Address;
+        // Absolute addresses; the DSO-relative ones are in source_locations (relativeAddress).
+        row.Ip = sample.Ip;
         row.IpLocationId = ipLocationId;
-        row.Addr = address?.Address ?? 0UL;
+        row.Addr = sample.Addr;
         row.AddressLocationId = addressLocationId;
         row.Period = sample.Period;
         row.InsnCnt = sample.InsnCount;

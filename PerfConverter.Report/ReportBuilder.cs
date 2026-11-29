@@ -33,6 +33,9 @@ public static class ReportBuilder
     public const int FormatVersion = 1;
     public const int FrameRecordSize = 32;
 
+    /// <summary>Per frame, same order as the frame file: f64 first instruction, f64 instructions, f32 self instructions, f32 cycles, u32 first branch, u32 branch count.</summary>
+    public const int StatsRecordSize = 32;
+
     public static ReportSummary Build(string parquetDirectory, string outputDirectory, ReportOptions? options = null, TextWriter? log = null)
     {
         options ??= new ReportOptions();
@@ -77,6 +80,10 @@ public static class ReportBuilder
         if (origin == ulong.MaxValue)
             origin = 0;
 
+        var rawMarkers = RawMarkers.Read(parquetDirectory);
+        var cpuStates = new JsonArray();
+        var decodeErrors = new JsonArray();
+        var auxLosses = new JsonArray();
         long totalFrames = 0, totalBranches = 0, totalInstructions = 0;
         foreach (var tid in tids.OrderByDescending(t => framesByTid.TryGetValue(t, out var f) ? f.Count : 0))
         {
@@ -90,6 +97,9 @@ public static class ReportBuilder
                 branches.ComputeVirtualTime(i => blockIds is null ? 1.0 : Math.Max(1, code!.InstructionCount(blockIds[i])));
                 for (var i = 0; i < branches.Count; i++)
                     branches.VirtualTime[i] -= origin;
+                // Blocks without code still executed at least the branch instruction: count 1.
+                branches.ComputeInstructionPositions(i => blockIds is null ? 1 : Math.Max(1, code!.InstructionCount(blockIds[i])));
+                CpuStates.Add(cpuStates, branches, rawMarkers.SwitchesFor(tid), origin);
 
                 if (blockIds is not null)
                     totalInstructions += WriteBranches(dataDirectory, branches, blockIds, code!);
@@ -97,13 +107,19 @@ public static class ReportBuilder
             }
 
             var thread = WriteThread(dataDirectory, tid, branches, frames, locations, origin, options, log);
+            rawMarkers.MapForThread(tid, branches, origin, decodeErrors, auxLosses);
             threads.Add(thread);
             totalFrames += frames.Count;
             branchesByTid.Remove(tid); // free memory early
         }
 
         code?.Write(dataDirectory);
-        var markers = ReadMarkers(parquetDirectory, origin, threads);
+        var markers = new JsonObject
+        {
+            ["decodeErrors"] = decodeErrors, // [tid, time, code, message, ip]
+            ["auxLoss"] = auxLosses,         // [tid, time, cpu]
+            ["cpuStates"] = cpuStates,       // [tid, start, end, kind, cpu, instruction]
+        };
         var profile = BuildProfile(threads, locations);
 
         using (var names = File.Create(Path.Combine(dataDirectory, "names.json")))
@@ -165,7 +181,10 @@ public static class ReportBuilder
         public long FrameCount;
         public long BranchCount;
         public double LevelZeroSpan;
-        public readonly List<(int Level, long Offset, int Count, double Start, double MaxEnd)> Blocks = [];
+        public readonly List<(int Level, long Offset, int Count, double Start, double MaxEnd, double InstructionStart, double InstructionMaxEnd)> Blocks = [];
+        public double Instructions;
+        public double Cycles;
+        public double[] BranchChunkInstructions = [];
         public long[] BranchChunkOffsets = [];
         public double[] BranchChunkStarts = [];
         public int BranchChunkSize;
@@ -190,11 +209,15 @@ public static class ReportBuilder
             ["branches"] = BranchCount,
             ["levelZeroSpan"] = LevelZeroSpan,
             ["frameFile"] = $"t{Tid}.frames.bin",
-            // [level, byteOffset, count, firstStart, maxEnd] per block, ordered by level then start.
-            ["blocks"] = new JsonArray(Blocks.Select(static b => (JsonNode?)new JsonArray(b.Level, b.Offset, b.Count, b.Start, b.MaxEnd)).ToArray()),
+            // [level, byteOffset, count, firstStart, maxEnd, firstInstruction, maxEndInstruction] per block, ordered by level then start.
+            ["blocks"] = new JsonArray(Blocks.Select(static b => (JsonNode?)new JsonArray(b.Level, b.Offset, b.Count, b.Start, b.MaxEnd, b.InstructionStart, b.InstructionMaxEnd)).ToArray()),
+            ["statsFile"] = $"t{Tid}.stats.bin",
+            ["instructions"] = Instructions,
+            ["cycles"] = Cycles,
             ["branchFile"] = BranchCount > 0 && BranchChunkOffsets.Length > 0 ? $"t{Tid}.branches.bin" : null,
             ["branchChunkSize"] = BranchChunkSize,
-            ["branchChunks"] = new JsonArray(BranchChunkOffsets.Select((o, i) => (JsonNode?)new JsonArray(o, BranchChunkStarts[i])).ToArray()),
+            // [byteOffset, firstVirtualTime, instructionsBefore] per chunk.
+            ["branchChunks"] = new JsonArray(BranchChunkOffsets.Select((o, i) => (JsonNode?)new JsonArray(o, BranchChunkStarts[i], BranchChunkInstructions[i])).ToArray()),
         };
     }
 
@@ -211,19 +234,26 @@ public static class ReportBuilder
             BranchCount = branches?.Count ?? 0,
             BranchChunkOffsets = branches?.ChunkOffsets ?? [],
             BranchChunkStarts = branches?.ChunkStarts ?? [],
+            BranchChunkInstructions = branches?.ChunkInstructions ?? [],
+            Instructions = branches is { Count: > 0 } ? branches.InstructionBefore[branches.Count] : 0,
+            Cycles = branches is { Count: > 0 } ? branches.CyclesBefore[branches.Count] : 0,
             BranchChunkSize = BranchChunkSize,
         };
 
         var n = frames.Count;
         var start = new double[n];
         var end = new double[n];
+        var startBranch = new int[n];
+        var endBranch = new int[n];
         for (var i = 0; i < n; i++)
         {
             var frame = frames[i];
             if (branches is { Count: > 0 } && frame.StartTrace != 0)
             {
-                start[i] = branches.VirtualTime[branches.IndexOf(frame.StartTrace)];
-                end[i] = branches.VirtualTime[branches.IndexOf(frame.EndTrace)];
+                startBranch[i] = branches.IndexOf(frame.StartTrace);
+                endBranch[i] = Math.Max(startBranch[i], branches.IndexOf(frame.EndTrace));
+                start[i] = branches.VirtualTime[startBranch[i]];
+                end[i] = branches.VirtualTime[endBranch[i]];
             }
             else
             {
@@ -264,6 +294,32 @@ public static class ReportBuilder
         var frameIndexById = new Dictionary<ulong, int>(n);
         for (var i = 0; i < n; i++)
             frameIndexById[frames[i].FrameId] = i;
+        var parent = new int[n];
+        for (var i = 0; i < n; i++)
+            parent[i] = frames[i].ParentFrameId != 0 && frameIndexById.TryGetValue(frames[i].ParentFrameId, out var p) ? p : -1;
+
+        // Exact instruction counts: instructions executed between the frame's first and last branch.
+        var hasInstructions = branches is { Count: > 0 };
+        var startInstruction = new double[n];
+        var inclusiveInstructions = new double[n];
+        var inclusiveCycles = new double[n];
+        var childInstructions = new double[n];
+        if (hasInstructions)
+        {
+            for (var i = 0; i < n; i++)
+            {
+                startInstruction[i] = branches!.InstructionBefore[startBranch[i]];
+                inclusiveInstructions[i] = branches.InstructionBefore[endBranch[i]] - startInstruction[i];
+                inclusiveCycles[i] = branches.CyclesBefore[endBranch[i]] - branches.CyclesBefore[startBranch[i]];
+            }
+
+            for (var i = 0; i < n; i++)
+                if (parent[i] >= 0)
+                    childInstructions[parent[i]] += inclusiveInstructions[i];
+        }
+
+        using var statsOutput = new FileStream(Path.Combine(dataDirectory, $"t{tid}.stats.bin"), FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20);
+        var statsRecord = new byte[StatsRecordSize];
 
         using var output = new FileStream(Path.Combine(dataDirectory, $"t{tid}.frames.bin"), FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20);
         var record = new byte[FrameRecordSize];
@@ -272,6 +328,7 @@ public static class ReportBuilder
             var blockLevel = level[order[blockStart]];
             var blockEnd = blockStart;
             var maxEnd = double.MinValue;
+            var maxEndInstruction = 0.0;
             var offset = output.Position;
             while (blockEnd < n && blockEnd - blockStart < options.BlockSize && level[order[blockEnd]] == blockLevel)
             {
@@ -295,11 +352,21 @@ public static class ReportBuilder
                 span1[31] = (byte)(frame.StartReason | (frame.EndReason << 4));
                 output.Write(record);
 
+                var stats = statsRecord.AsSpan();
+                BinaryPrimitives.WriteDoubleLittleEndian(stats, startInstruction[i]);
+                BinaryPrimitives.WriteDoubleLittleEndian(stats[8..], inclusiveInstructions[i]);
+                BinaryPrimitives.WriteSingleLittleEndian(stats[16..], (float)Math.Max(0, inclusiveInstructions[i] - childInstructions[i]));
+                BinaryPrimitives.WriteSingleLittleEndian(stats[20..], (float)inclusiveCycles[i]);
+                BinaryPrimitives.WriteUInt32LittleEndian(stats[24..], (uint)startBranch[i]);
+                BinaryPrimitives.WriteUInt32LittleEndian(stats[28..], (uint)(endBranch[i] - startBranch[i]));
+                statsOutput.Write(statsRecord);
+
                 maxEnd = Math.Max(maxEnd, end[i]);
+                maxEndInstruction = Math.Max(maxEndInstruction, startInstruction[i] + inclusiveInstructions[i]);
                 blockEnd++;
             }
 
-            report.Blocks.Add((blockLevel, offset, blockEnd - blockStart, start[order[blockStart]], maxEnd));
+            report.Blocks.Add((blockLevel, offset, blockEnd - blockStart, start[order[blockStart]], maxEnd, startInstruction[order[blockStart]], maxEndInstruction));
             blockStart = blockEnd;
         }
 
@@ -317,7 +384,7 @@ public static class ReportBuilder
             report.FrameName[i] = locations.NameId[location];
             report.FrameEntry[i] = locations.SymbolOffset[location] == 0 && frame.StartReason == (byte)StackFrameBoundaryReason.Call && !locations.IsOsr[location];
             report.FrameDuration[i] = end[i] - start[i];
-            report.FrameParent[i] = frame.ParentFrameId != 0 && frameIndexById.TryGetValue(frame.ParentFrameId, out var p) ? p : -1;
+            report.FrameParent[i] = parent[i];
             report.FrameDepth[i] = (int)frame.Depth;
         }
 
@@ -338,6 +405,7 @@ public static class ReportBuilder
         var chunks = (branches.Count + BranchChunkSize - 1) / BranchChunkSize;
         branches.ChunkOffsets = new long[chunks];
         branches.ChunkStarts = new double[chunks];
+        branches.ChunkInstructions = new double[chunks];
         using var output = new FileStream(Path.Combine(dataDirectory, $"t{branches.Tid}.branches.bin"), FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20);
         var record = new byte[BranchRecordSize];
         for (var i = 0; i < branches.Count; i++)
@@ -346,6 +414,7 @@ public static class ReportBuilder
             {
                 branches.ChunkOffsets[i / BranchChunkSize] = output.Position;
                 branches.ChunkStarts[i / BranchChunkSize] = branches.VirtualTime[i];
+                branches.ChunkInstructions[i / BranchChunkSize] = branches.InstructionBefore[i];
             }
 
             var span = record.AsSpan();
@@ -444,36 +513,6 @@ public static class ReportBuilder
         }
 
         return false;
-    }
-
-    static JsonObject ReadMarkers(string parquetDirectory, ulong origin, List<ThreadReport> threads)
-    {
-        // Markers are placed on raw time (they have no branch sequence number); close enough for display.
-        var errors = new JsonArray();
-        var errorsPath = Path.Combine(parquetDirectory, "decode_errors.parquet");
-        if (File.Exists(errorsPath))
-        {
-            using var stream = File.OpenRead(errorsPath);
-            using var reader = DecodeErrorRowSchema.CreateRowReader(stream);
-            foreach (var row in reader)
-                errors.Add(new JsonArray(row.Tid, row.Time - (double)origin, row.Code, Encoding.UTF8.GetString(row.Message.Value), $"0x{row.Ip:x}"));
-        }
-
-        var losses = new JsonArray();
-        var lossPath = Path.Combine(parquetDirectory, "aux_loss.parquet");
-        if (File.Exists(lossPath))
-        {
-            using var stream = File.OpenRead(lossPath);
-            using var reader = AuxDataLossRowSchema.CreateRowReader(stream);
-            foreach (var row in reader)
-                losses.Add(new JsonArray(row.Tid, row.Time - (double)origin, row.Cpu));
-        }
-
-        return new JsonObject
-        {
-            ["decodeErrors"] = errors, // [tid, time, code, message, ip]
-            ["auxLoss"] = losses,      // [tid, time, cpu]
-        };
     }
 
     static void WriteLocations(string path, LocationTable locations)

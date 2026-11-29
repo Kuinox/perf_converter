@@ -5,10 +5,11 @@
 
 import { RectRenderer } from './gl.js';
 import { FLAG_JIT, FLAG_KERNEL, REASONS } from './data.js';
-import { colorFor, formatDuration, formatTime, INSTRUCTION_COLORS, labelVariants, niceStep } from './format.js';
+import { colorFor, formatCount, formatDuration, formatTime, INSTRUCTION_COLORS, labelVariants, niceStep } from './format.js';
 
 const RULER = 26;
 const HEADER = 22;
+const STATE = 8;
 const LANE = 18;
 const ROW = 18;
 const TRACK_GAP = 6;
@@ -19,8 +20,14 @@ const BACKGROUND = [0.075, 0.08, 0.09];
 const COLORS = {
   header: pack(34, 37, 43), headerHover: pack(44, 48, 56), lane: pack(24, 26, 30), laneBranch: pack(80, 86, 98),
   error: pack(240, 70, 70), loss: pack(255, 160, 40), annotation: pack(90, 200, 255), cursor: pack(255, 255, 255, 120),
-  range: pack(90, 160, 255, 50),
+  range: pack(90, 160, 255, 50), offCpu: pack(10, 12, 14, 150),
 };
+// CPU lane: why the thread was not running its own user code.
+export const STATE_COLORS = {
+  interrupt: pack(230, 80, 230), syscall: pack(235, 70, 70), kernel: pack(240, 150, 60),
+  preempted: pack(150, 156, 168), blocked: pack(78, 98, 140),
+};
+const OFF_CPU = new Set(['preempted', 'blocked']);
 
 function pack(r, g, b, a = 255) { return ((a << 24) | (b << 16) | (g << 8) | r) >>> 0; }
 
@@ -34,6 +41,8 @@ export class Timeline {
     this.ctx = this.overlay.getContext('2d');
     this.renderer = new RectRenderer(this.glCanvas);
 
+    this.axis = 'time';           // 'time' (ns since trace start) or 'instructions' (executed by each thread)
+    this.showInstructionCounts = true;
     this.t0 = data.start;
     this.t1 = data.end;
     this.scrollY = 0;
@@ -86,8 +95,9 @@ export class Timeline {
   }
 
   fitAll() {
-    const pad = (this.data.end - this.data.start) * 0.01;
-    this.setView(this.data.start - pad, this.data.end + pad, true);
+    const [a, b] = this.domain();
+    const pad = (b - a) * 0.01;
+    this.setView(a - pad, b + pad, true);
   }
 
   zoomTo(start, end, tid) {
@@ -100,13 +110,77 @@ export class Timeline {
     const track = this.tracks.find(t => t.thread.tid === tid);
     if (!track) return;
     if (track.collapsed) { track.collapsed = false; this.layout(); }
-    const y = track.y + HEADER + LANE + depth * ROW;
+    const y = track.y + HEADER + STATE + LANE + depth * ROW;
     if (y < this.scrollY + RULER || y > this.scrollY + this.height - 60) this.scrollY = Math.max(0, y - this.height / 3);
     this.clampScroll();
     this.invalidate();
   }
 
   nsPerPx() { return (this.t1 - this.t0) / this.width; }
+
+  /** Extent of the current axis. */
+  domain() {
+    return this.axis === 'time' ? [this.data.start, this.data.end] : [0, this.data.maxInstructions];
+  }
+
+  /** Switch between the time axis and the instruction axis, keeping the same region in view. */
+  setAxis(axis) {
+    if (axis === this.axis || (axis === 'instructions' && !this.data.maxInstructions)) return;
+    const thread = this.focusThread();
+    const [a, b] = axis === 'instructions'
+      ? [this.timeToInstruction(thread, this.t0), this.timeToInstruction(thread, this.t1)]
+      : [this.instructionToTime(thread, this.t0), this.instructionToTime(thread, this.t1)];
+    this.axis = axis;
+    this.setView(a, Math.max(b, a + 1));
+    this.callbacks.onAxisChanged?.(axis);
+  }
+
+  focusThread() {
+    return this.selection?.thread ?? this.selection?.track?.thread ?? this.data.threads[0];
+  }
+
+  /** Approximate instruction index of a time on a thread (piecewise linear over branch chunks); exact at chunk starts. */
+  timeToInstruction(thread, t) {
+    const c = thread.branchChunks;
+    if (!c?.length || c[0][2] === undefined) return 0;
+    const i = Math.min(c.length - 1, Math.max(0, upperBound(c, t, e => e[1]) - 1));
+    const t0 = c[i][1], x0 = c[i][2];
+    const t1 = i + 1 < c.length ? c[i + 1][1] : thread.end, x1 = i + 1 < c.length ? c[i + 1][2] : thread.instructions;
+    return t1 > t0 ? x0 + (x1 - x0) * Math.min(1, Math.max(0, (t - t0) / (t1 - t0))) : x0;
+  }
+
+  instructionToTime(thread, x) {
+    const c = thread.branchChunks;
+    if (!c?.length || c[0][2] === undefined) return thread.start;
+    const i = Math.min(c.length - 1, Math.max(0, upperBound(c, x, e => e[2]) - 1));
+    const x0 = c[i][2], t0 = c[i][1];
+    const x1 = i + 1 < c.length ? c[i + 1][2] : thread.instructions, t1 = i + 1 < c.length ? c[i + 1][1] : thread.end;
+    return x1 > x0 ? t0 + (t1 - t0) * Math.min(1, Math.max(0, (x - x0) / (x1 - x0))) : t0;
+  }
+
+  /** A time range on the current axis (for navigation from times: function table, agent, markers). */
+  axisRange(start, end, tid) {
+    if (this.axis === 'time') return [start, end];
+    const thread = this.data.threads.find(t => t.tid === tid) ?? this.focusThread();
+    return [this.timeToInstruction(thread, start), this.timeToInstruction(thread, end)];
+  }
+
+  /** [start, end] of a selected frame or code block on the current axis. */
+  entryRange(entry) {
+    if (entry.cpuState) return this.axisRange(entry.start, entry.end, entry.track.thread.tid);
+    if (entry.lane) return this.axis === 'time' ? [entry.start, entry.end] : [entry.instructionStart, entry.instructionEnd];
+    return this.axis === 'time' ? [entry.start, entry.start + entry.duration] : [entry.instructionStart, entry.instructionStart + entry.instructions];
+  }
+
+  zoomToEntry(entry) {
+    const [a, b] = this.entryRange(entry);
+    this.zoomTo(a, b, entry.tid ?? entry.track?.thread.tid);
+  }
+
+  zoomToTime(start, end, tid) {
+    const [a, b] = this.axisRange(start, end, tid);
+    this.zoomTo(a, b, tid);
+  }
 
   setHighlight(nameIds, label) {
     if (!nameIds) { this.highlight = null; this.highlightLabel = ''; }
@@ -147,7 +221,7 @@ export class Timeline {
     let y = RULER;
     for (const track of this.tracks) {
       track.y = y;
-      track.height = HEADER + (track.collapsed ? 0 : LANE + (track.thread.maxDepth + 1) * ROW);
+      track.height = HEADER + (track.collapsed ? 0 : STATE + LANE + (track.thread.maxDepth + 1) * ROW);
       y += track.height + TRACK_GAP;
     }
     this.contentHeight = y;
@@ -225,27 +299,32 @@ export class Timeline {
       labels.push({ header: track, y: top });
 
       if (track.collapsed) continue;
-      const laneTop = top + HEADER;
-      r.push(0, laneTop, W, LANE, COLORS.lane);
-      if (thread.branchFile && nsPerPx < LANE_MAX_NS_PER_PX) this.drawInstructionLane(track, laneTop, labels);
-
+      const instructionsAxis = this.axis === 'instructions';
+      // Time-equivalent zoom for this thread (level selection and lane thresholds are in ns).
+      const nsEq = instructionsAxis ? nsPerPx * (thread.end - thread.start) / Math.max(1, thread.instructions) : nsPerPx;
+      const stateTop = top + HEADER;
+      const laneTop = stateTop + STATE;
       const rowsTop = laneTop + LANE;
+      r.push(0, stateTop, W, STATE + LANE, COLORS.lane);
+      this.drawCpuStates(track, stateTop, rowsTop, labels);
+      if (thread.branchFile && nsEq < LANE_MAX_NS_PER_PX) this.drawInstructionLane(track, laneTop, labels);
+
       const firstRow = Math.max(0, Math.floor((RULER - rowsTop) / ROW));
       const lastRow = Math.min(thread.maxDepth, Math.floor((H - rowsTop) / ROW));
       if (lastRow < firstRow) continue;
 
       // Levels whose frames can be >= MIN_RECT_PX wide at this zoom.
-      const maxLevel = Math.floor(1 + Math.log2(thread.levelZeroSpan / (this.data.manifest.pixelsPerSpan * MIN_RECT_PX * nsPerPx)));
+      const maxLevel = Math.floor(1 + Math.log2(thread.levelZeroSpan / (this.data.manifest.pixelsPerSpan * MIN_RECT_PX * nsEq)));
       for (let level = 0; level < thread.levels.length && level <= maxLevel; level++) {
         const blocks = thread.levels[level];
         if (!blocks) continue;
-        const reach = thread.maxDuration[level];
         for (const block of blocks) {
-          if (block.start > t1 || block.maxEnd < t0) continue;
+          if (instructionsAxis ? (block.instructionStart > t1 || block.instructionMaxEnd < t0) : (block.start > t1 || block.maxEnd < t0)) continue;
           const frames = this.data.frameBlock(thread, block);
-          if (!frames) continue;
-          let i = level === 0 ? 0 : frames.lowerBound(t0 - reach);
-          const f64 = frames.f64;
+          if (!frames || (instructionsAxis && !frames.s64)) continue;
+          // Positions on the current axis: time (f64 start/duration) or instructions (stats).
+          const f64 = instructionsAxis ? frames.s64 : frames.f64;
+          let i = instructionsAxis ? frames.lowerBoundInstruction(t0 - frames.maxDuration[1]) : frames.lowerBound(t0 - frames.maxDuration[0]);
           for (; i < frames.count; i++) {
             const start = f64[i * 4];
             if (start > t1) break;
@@ -269,7 +348,7 @@ export class Timeline {
             r.push(x, y, w, ROW - 1, color, style);
             rects++;
             this.visible.push(frames, i, track);
-            if (w >= LABEL_MIN_PX) labels.push({ x, y, w, name, dim: style === 2 });
+            if (w >= LABEL_MIN_PX) labels.push({ x, y, w, name, dim: style === 2, count: this.showInstructionCounts && frames.s64 ? frames.s64[i * 4 + 1] : 0 });
           }
         }
       }
@@ -295,19 +374,26 @@ export class Timeline {
     const nsPerPx = this.nsPerPx();
     const chunks = thread.branchChunks;
     if (!chunks.length) return;
-    let c = upperBound(chunks, this.t0, e => e[0 + 1]) - 1;
+    const instructionsAxis = this.axis === 'instructions';
+    const key = instructionsAxis ? 2 : 1;
+    if (instructionsAxis && chunks[0][2] === undefined) return;
+    let c = upperBound(chunks, this.t0, e => e[key]) - 1;
     if (c < 0) c = 0;
     const code = this.data.loadCode();
+    if (instructionsAxis && !code) return;
     let lastPixel = -Infinity;
-    for (; c < chunks.length && chunks[c][1] <= this.t1; c++) {
+    for (; c < chunks.length && chunks[c][key] <= this.t1; c++) {
       const chunk = this.data.branchChunk(thread, c);
       if (!chunk) continue;
       const next = c + 1 < chunks.length ? this.data.branchChunk(thread, c + 1) : null;
-      let i = Math.max(0, chunk.lowerBound(this.t0) - 1);
+      // Exact instruction positions on the instruction axis; virtual times otherwise.
+      const positions = instructionsAxis ? this.data.chunkInstructions(thread, c, chunk) : null;
+      const at = instructionsAxis ? (k => positions[k]) : (k => chunk.f64[k * 2]);
+      let i = instructionsAxis ? Math.max(0, upperBound(positions, this.t0, v => v) - 2) : Math.max(0, chunk.lowerBound(this.t0) - 1);
       for (; i < chunk.count; i++) {
-        const a = chunk.f64[i * 2];
+        const a = at(i);
         if (a > this.t1) break;
-        const b = i + 1 < chunk.count ? chunk.f64[(i + 1) * 2] : next ? next.f64[0] : a + nsPerPx;
+        const b = instructionsAxis ? positions[i + 1] : (i + 1 < chunk.count ? chunk.f64[(i + 1) * 2] : next ? next.f64[0] : a + nsPerPx);
         if (b < this.t0) continue;
         const x0 = (a - this.t0) / nsPerPx;
         const x1 = (b - this.t0) / nsPerPx;
@@ -349,13 +435,18 @@ export class Timeline {
     for (const track of this.tracks) {
       const top = track.y - this.scrollY;
       if (top > this.height || top + HEADER < RULER) continue;
+      const position = this.axis === 'time' ? (t => t) : (t => this.timeToInstruction(track.thread, t));
       for (const [tid, time] of markers.decodeErrors) {
-        if (tid !== track.thread.tid || time < this.t0 || time > this.t1) continue;
-        r.push((time - this.t0) / nsPerPx - 1, top + 2, 3, HEADER - 4, COLORS.error);
+        if (tid !== track.thread.tid) continue;
+        const x = position(time);
+        if (x < this.t0 || x > this.t1) continue;
+        r.push((x - this.t0) / nsPerPx - 1, top + 2, 3, HEADER - 4, COLORS.error);
       }
       for (const [tid, time] of markers.auxLoss) {
-        if (tid !== track.thread.tid || time < this.t0 || time > this.t1) continue;
-        r.push((time - this.t0) / nsPerPx - 1, top + 2, 3, HEADER - 4, COLORS.loss);
+        if (tid !== track.thread.tid) continue;
+        const x = position(time);
+        if (x < this.t0 || x > this.t1) continue;
+        r.push((x - this.t0) / nsPerPx - 1, top + 2, 3, HEADER - 4, COLORS.loss);
       }
     }
   }
@@ -366,11 +457,12 @@ export class Timeline {
       const track = this.tracks.find(t => t.thread.tid === a.tid);
       const top = track ? track.y - this.scrollY : RULER;
       const height = track ? track.height : this.height;
-      const x0 = (a.start - this.t0) / nsPerPx, x1 = (a.end - this.t0) / nsPerPx;
+      const [start, end] = this.axisRange(a.start, a.end, a.tid);
+      const x0 = (start - this.t0) / nsPerPx, x1 = (end - this.t0) / nsPerPx;
       if (x1 < 0 || x0 > this.width) continue;
       r.push(x0, top, Math.max(2, x1 - x0), height, (COLORS.annotation & 0x00ffffff) | (40 << 24));
       r.push(x0, top, 2, height, COLORS.annotation);
-      labels.push({ x: x0 + 4, y: top + (track ? HEADER + LANE + 1 : 3), w: Math.max(400, x1 - x0), text: `✎ ${a.text}`, annotation: true });
+      labels.push({ x: x0 + 4, y: top + (track ? HEADER + STATE + LANE + 1 : 3), w: Math.max(400, x1 - x0), text: `✎ ${a.text}`, annotation: true });
     }
   }
 
@@ -386,7 +478,13 @@ export class Timeline {
       if (text === undefined) {
         let variants = this.labelCache.get(label.name);
         if (!variants) { variants = labelVariants(this.data.names[label.name]); this.labelCache.set(label.name, variants); }
-        text = variants.find(v => v.length <= maxChars) ?? variants[2];
+        text = undefined;
+        if (label.count) {
+          const suffix = ` · ${formatCount(label.count)} insn`;
+          const withCount = variants.find(v => v.length + suffix.length <= maxChars);
+          if (withCount) text = withCount + suffix;
+        }
+        text ??= variants.find(v => v.length <= maxChars) ?? variants[2];
       }
       if (label.mono && text.length > maxChars) {
         // Instruction: fall back to the mnemonic ('mov'), the full text is in the tooltip.
@@ -421,7 +519,7 @@ export class Timeline {
     // Space ticks by the width of their labels so they never overlap.
     let step = niceStep(nsPerPx * 90);
     for (let i = 0; i < 4; i++) {
-      const width = ctx.measureText(formatTime(this.t1, step)).width + 18;
+      const width = ctx.measureText(this.formatAxis(this.t1, step)).width + 28;
       const needed = niceStep(nsPerPx * width);
       if (needed <= step) break;
       step = needed;
@@ -432,9 +530,45 @@ export class Timeline {
     for (let t = Math.ceil(this.t0 / step) * step; t <= this.t1; t += step) {
       const x = Math.round((t - this.t0) / nsPerPx) + 0.5;
       ctx.moveTo(x, RULER - 7); ctx.lineTo(x, RULER);
-      ctx.fillText(formatTime(t, step), x + 3, RULER / 2 - 2);
+      ctx.fillText(this.formatAxis(t, step), x + 3, RULER / 2 - 2);
     }
     ctx.stroke();
+  }
+
+  formatAxis(t, step) {
+    if (this.axis === 'time') return formatTime(t, step);
+    // Exact instruction indexes when zoomed in ('147,237,410'), compact otherwise ('147.2M').
+    if (step < 1) return t.toFixed(1);
+    return step < 1000 ? Math.round(t).toLocaleString('en-US') : formatCount(Math.round(t), step);
+  }
+
+  /** The CPU lane (interrupts, syscalls, off-CPU) and a shade over the frames while the thread was off the CPU. */
+  drawCpuStates(track, stateTop, rowsTop, labels) {
+    const states = this.data.cpuStates.get(track.thread.tid);
+    if (!states) return;
+    const nsPerPx = this.nsPerPx();
+    const instructionsAxis = this.axis === 'instructions';
+    const rowsHeight = (track.thread.maxDepth + 1) * ROW;
+    let lastPixel = -Infinity;
+    // States are sorted by start time; on the instruction axis their position is the instruction they interrupt.
+    let i = instructionsAxis ? 0 : Math.max(0, upperBound(states, this.t0 - 1e7, s => s[1]) - 1);
+    for (; i < states.length; i++) {
+      const s = states[i];
+      let a, b;
+      if (instructionsAxis) { a = b = s[5] ?? 0; }
+      else { a = s[1]; b = s[2]; if (a > this.t1) break; }
+      if (b < this.t0 || a > this.t1) continue;
+      let x = (a - this.t0) / nsPerPx, w = (b - a) / nsPerPx;
+      if (w < 2) {
+        if (Math.floor(x) <= lastPixel) continue; // one marker per pixel column
+        w = 2; x -= 1;
+      }
+      lastPixel = Math.floor(x + w);
+      const color = STATE_COLORS[s[3]] ?? STATE_COLORS.kernel;
+      this.renderer.push(x, stateTop + 1, w, STATE - 2, color);
+      if (OFF_CPU.has(s[3]) && w > 2) this.renderer.push(x, rowsTop, w, rowsHeight, COLORS.offCpu);
+      if (w > 90) labels.push({ x, y: stateTop - 5, w, text: `${s[3]} ${formatDuration(b - a)}`, mono: true });
+    }
   }
 
   // ----- hit testing -----
@@ -445,15 +579,18 @@ export class Timeline {
       if (y >= top && y < top + HEADER) return { header: track };
       if (track.collapsed || y < top || y >= top + track.height) continue;
       const t = this.t0 + x * this.nsPerPx();
-      if (y < top + HEADER + LANE) return this.hitLane(track, x);
-      const depth = Math.floor((y - top - HEADER - LANE) / ROW);
+      if (y < top + HEADER + STATE) return this.hitCpuState(track, x);
+      if (y < top + HEADER + STATE + LANE) return this.hitLane(track, x);
+      const depth = Math.floor((y - top - HEADER - STATE - LANE) / ROW);
+      const instructionsAxis = this.axis === 'instructions';
       let best = null, bestDistance = Infinity;
       const v = this.visible;
       for (let k = 0; k < v.length; k += 3) {
         if (v[k + 2] !== track) continue;
         const frames = v[k], i = v[k + 1];
         if (frames.depth(i) !== depth) continue;
-        const start = frames.start(i), end = start + frames.duration(i);
+        const start = instructionsAxis ? frames.instructionStart(i) : frames.start(i);
+        const end = start + (instructionsAxis ? frames.instructions(i) : frames.duration(i));
         const distance = t < start ? start - t : t > end ? t - end : 0;
         if (distance < bestDistance) { best = { frames, i }; bestDistance = distance; }
       }
@@ -463,22 +600,46 @@ export class Timeline {
     return null;
   }
 
+  hitCpuState(track, x) {
+    const states = this.data.cpuStates.get(track.thread.tid);
+    const t = this.t0 + x * this.nsPerPx();
+    if (!states) return { track, time: t };
+    const slack = 3 * this.nsPerPx();
+    const instructionsAxis = this.axis === 'instructions';
+    let best = null, bestDistance = Infinity;
+    for (const s of states) {
+      const a = instructionsAxis ? s[5] : s[1], b = instructionsAxis ? s[5] : s[2];
+      const d = t < a ? a - t : t > b ? t - b : 0;
+      if (d < bestDistance) { best = s; bestDistance = d; }
+    }
+    if (!best || bestDistance > slack) return { track, time: t };
+    return { cpuState: true, track, tid: track.thread.tid, kind: best[3], start: best[1], end: best[2], cpu: best[4], instruction: best[5] };
+  }
+
   hitLane(track, x) {
     const t = this.t0 + x * this.nsPerPx();
     const thread = track.thread;
     const chunks = thread.branchChunks;
-    let c = upperBound(chunks, t, e => e[1]) - 1;
+    const instructionsAxis = this.axis === 'instructions';
+    let c = upperBound(chunks, t, e => e[instructionsAxis ? 2 : 1]) - 1;
     if (c < 0) return { track, time: t };
     const chunk = this.data.branchChunk(thread, c);
     if (!chunk) return { track, time: t };
-    const i = Math.max(0, chunk.lowerBound(t) - (chunk.lowerBound(t) < chunk.count && chunk.time(chunk.lowerBound(t)) === t ? 0 : 1));
+    const positions = this.data.chunkInstructions(thread, c, chunk);
+    let i;
+    if (instructionsAxis && positions) i = Math.min(chunk.count - 1, Math.max(0, upperBound(positions, t, v => v) - 1));
+    else i = Math.max(0, chunk.lowerBound(t) - (chunk.lowerBound(t) < chunk.count && chunk.time(chunk.lowerBound(t)) === t ? 0 : 1));
     const next = i + 1 < chunk.count ? chunk.time(i + 1) : (c + 1 < chunks.length ? chunks[c + 1][1] : chunk.time(i));
     const block = chunk.block(i);
-    const entry = { lane: true, track, branchIndex: chunk.firstIndex + i, start: chunk.time(i), end: next, block, flags: chunk.flags(i) };
+    const entry = {
+      lane: true, track, branchIndex: chunk.firstIndex + i, start: chunk.time(i), end: next, block, flags: chunk.flags(i),
+      instructionStart: positions ? positions[i] : 0, instructionEnd: positions ? positions[i + 1] : 0,
+    };
     const code = this.data.code;
     if (code && block) {
       const count = code.count(block);
-      const k = Math.min(count - 1, Math.max(0, Math.floor((t - entry.start) / Math.max(1e-9, entry.end - entry.start) * count)));
+      const fraction = instructionsAxis ? (t - entry.instructionStart) / Math.max(1e-9, entry.instructionEnd - entry.instructionStart) : (t - entry.start) / Math.max(1e-9, entry.end - entry.start);
+      const k = Math.min(count - 1, Math.max(0, Math.floor(fraction * count)));
       const first = code.first(block);
       entry.name = code.name(block);
       entry.instruction = {
@@ -500,6 +661,8 @@ export class Timeline {
     return {
       tid: thread.tid, thread, frameId: frames.frameId(i), name: frames.name(i), location: frames.location(i),
       start: frames.start(i), duration: frames.duration(i), depth: frames.depth(i), flags: frames.flags(i),
+      instructionStart: frames.instructionStart(i), instructions: frames.instructions(i), selfInstructions: frames.selfInstructions(i),
+      cycles: frames.cycles(i), firstBranch: frames.firstBranch(i), branchCount: frames.branchCount(i),
       startReason: REASONS[reasons & 15], endReason: REASONS[reasons >> 4],
       kernel: (frames.flags(i) & FLAG_KERNEL) !== 0,
     };
@@ -579,22 +742,18 @@ export class Timeline {
       if (d.moved) return;
       const hit = this.hitTest(e.offsetX, e.offsetY);
       if (hit?.header) { hit.header.collapsed = !hit.header.collapsed; this.layout(); return; }
-      this.select(hit && (hit.frameId !== undefined || hit.lane) ? hit : null);
+      this.select(hit && (hit.frameId !== undefined || hit.lane || hit.cpuState) ? hit : null);
     });
     el.addEventListener('pointerleave', () => { this.mouse = null; this.hover = null; this.callbacks.onHover?.(null); this.invalidate(); });
     el.addEventListener('dblclick', e => {
       const hit = this.hitTest(e.offsetX, e.offsetY);
-      if (hit && hit.frameId !== undefined) this.zoomTo(hit.start, hit.start + hit.duration);
-      else if (hit?.lane) this.zoomTo(hit.start, hit.end);
+      if (hit && (hit.frameId !== undefined || hit.lane || hit.cpuState)) this.zoomToEntry(hit);
     });
     window.addEventListener('keydown', e => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       const k = e.key.toLowerCase();
       if ('wasd'.includes(k) && k.length === 1) { this.keys.add(k); e.preventDefault(); }
-      else if (k === 'f' && this.selection) {
-        const s = this.selection;
-        this.zoomTo(s.start, s.start + (s.duration ?? (s.end - s.start)));
-      }
+      else if (k === 'f' && this.selection) this.zoomToEntry(this.selection);
       else if (k === '0' || k === 'home') this.fitAll();
       else if (k === 'escape') { this.select(null); this.setHighlight(null); this.callbacks.onEscape?.(); }
       else if (k === 'arrowup' && this.selection?.frameId !== undefined) this.navigateSelection('parent');
@@ -622,7 +781,8 @@ export class Timeline {
     const target = candidates[0];
     if (!target) return;
     this.select(target);
-    if (target.start < this.t0 || target.start + target.duration > this.t1) this.zoomTo(target.start, target.start + target.duration);
+    const [a, b] = this.entryRange(target);
+    if (a < this.t0 || b > this.t1) this.zoomToEntry(target);
     this.scrollToTrack(target.tid, target.depth);
   }
 }

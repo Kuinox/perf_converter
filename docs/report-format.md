@@ -9,8 +9,9 @@ report/
   data/names.json                 function display names (index = name id)
   data/locations.json             per code location: name, module, JIT tier, source file/line, entry offset
   data/profile.json               per function: calls, frames, self/inclusive/max ns, where the longest call is
-  data/markers.json               decode errors and AUX losses
+  data/markers.json               decode errors, AUX losses, CPU states (interrupts, syscalls, off-CPU)
   data/t<tid>.frames.bin          frames of a thread, by level (below)
+  data/t<tid>.stats.bin           per frame (same order): exact instruction position/count, cycles, branch range
   data/t<tid>.branches.bin        every taken branch of a thread, in order
   data/code.blocks.bin            disassembled straight-line code blocks
   data/code.insns.bin, code.text.json   their instructions
@@ -39,7 +40,7 @@ stored once, in the **level** where it first becomes visible:
   span `levelZeroSpan / 2^L`, and shorter than twice that, except level 0 which holds every longer frame.
 
 Within a level, frames are sorted by start and cut into **blocks** of 2048 records. `manifest.threads[].blocks`
-lists `[level, byteOffset, count, firstStart, maxEnd]` for each block. To draw a view `[t0, t1]` at `ns/px`,
+lists `[level, byteOffset, count, firstStart, maxEnd, firstInstruction, maxEndInstruction]` for each block. To draw a view `[t0, t1]` at `ns/px`,
 the viewer takes levels `0 .. 1 + log2(levelZeroSpan / (2048 * 0.35 * ns/px))`, and the blocks of those levels
 overlapping the view, fetched with HTTP range requests and cached. Inside a block it binary-searches
 `t0 - maxDuration(level)`. The work per frame depends on what is on screen, not on the trace size.
@@ -57,10 +58,39 @@ Frame record (32 bytes):
 | 30 | u8 | flags: 1 = entry (a call to the function's first instruction), 2 = kernel stack, 4 = JIT code |
 | 31 | u8 | start reason (low 4 bits), end reason (high 4 bits): call, trace_resume, return, trace_end, aux_loss, end_of_input, unwound |
 
+## Frame stats (instruction axis)
+
+`t<tid>.stats.bin` has one 32-byte record per frame record, at the same byte offset:
+
+| offset | type | field |
+|---|---|---|
+| 0 | f64 | instructions executed on the thread before the frame starts (exact) |
+| 8 | f64 | instructions executed during the frame (inclusive) |
+| 16 | f32 | self instructions (inclusive minus direct callees) |
+| 20 | f32 | cycles during the frame (only with cycle-accurate recording, else 0) |
+| 24 | u32 | first branch index of the frame |
+| 28 | u32 | number of branches in the frame |
+
+Instruction positions are prefix sums of the instruction counts of the code blocks executed between branches
+(1 for a block without code), so they are exact where the trace has no decode error. The viewer's
+instruction axis places frames on them; frames inside a level stay sorted on both axes.
+
+## CPU states
+
+`markers.json` → `cpuStates`: `[tid, start, end, kind, cpu, instruction]` where `kind` is
+
+- `preempted` / `blocked`: off the CPU, from context switches (`switches.parquet`, recorded with
+  `--switch-events`; `preempted` when switched out while runnable);
+- `interrupt`: the user-space trace stopped asynchronously (interrupt, timer, page fault) and resumed;
+- `syscall`: a system call; `kernel`: another trace stop.
+
+Times are viewer times (raw switch times mapped onto the thread's virtual time); `instruction` is the
+instruction position where the thread stopped.
+
 ## Branches and code
 
 `t<tid>.branches.bin`: one 16-byte record per taken branch, in trace order, in chunks of `branchChunkSize`
-(16384) records; `branchChunks` lists `[byteOffset, firstVirtualTime]` per chunk.
+(16384) records; `branchChunks` lists `[byteOffset, firstVirtualTime, instructionsBefore]` per chunk.
 
 | offset | type | field |
 |---|---|---|

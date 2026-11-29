@@ -9,6 +9,12 @@ public readonly struct OwnedPerfSample
     public uint Tid { get; init; }
     public ulong Time { get; init; }
     public ulong Id { get; init; }
+
+    /// <summary>Absolute instruction pointer of the sample (for a branch: its source).</summary>
+    public ulong Ip { get; init; }
+
+    /// <summary>Absolute address of the sample (for a branch: its target).</summary>
+    public ulong Addr { get; init; }
     public ulong Period { get; init; }
     public ulong Weight { get; init; }
     public ulong InsnCount { get; init; }
@@ -28,6 +34,8 @@ public readonly struct OwnedPerfSample
             Tid = sample->tid,
             Time = sample->time,
             Id = sample->id,
+            Ip = (ulong)sample->ip,
+            Addr = (ulong)sample->addr,
             Period = sample->period,
             Weight = sample->weight,
             InsnCount = sample->insn_cnt,

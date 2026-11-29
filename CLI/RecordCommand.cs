@@ -143,6 +143,8 @@ static class RecordCommand
                 PerfBufferSize.Mebibytes(1),
                 PerfBufferSize.Mebibytes(settings.AuxBufferMb)),
             UseKernelCore = settings.Kernel,
+            // When the thread was off the CPU (preempted or blocked): shown in the viewer's CPU lane.
+            ExtraPerfRecordArguments = ["--switch-events"],
             Target = new CommandTarget(
                 settings.Command[0],
                 settings.Command[1..],

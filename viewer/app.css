@@ -72,3 +72,12 @@ pre.code .current { background: #3b4a63; display: block; }
 .badge { display: inline-block; padding: 0 6px; border-radius: 9px; background: var(--panel2); border: 1px solid var(--line); font-size: 11px; color: var(--muted); }
 .badge.warn { color: var(--warn); border-color: #5a4320; }
 .badge.ok { color: #6fd38a; border-color: #2c5a3a; }
+
+.segmented { display: inline-flex; }
+.segmented button { border-radius: 0; }
+.segmented button:first-child { border-radius: 5px 0 0 5px; }
+.segmented button:last-child { border-radius: 0 5px 5px 0; border-left: 0; }
+.segmented button.active { background: #2a3a52; border-color: var(--accent); }
+.segmented button:disabled { opacity: .4; cursor: default; }
+label.check { display: inline-flex; gap: 4px; align-items: center; font-size: 12px; }
+.list.executed li { font-size: 12px; }

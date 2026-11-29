@@ -76,3 +76,12 @@ export const INSTRUCTION_COLORS = [
 export function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 }
+
+/** 1234 -> '1.2k', 3_400_000 -> '3.4M'. With a tick step, keeps enough digits to tell ticks apart. */
+export function formatCount(n, step) {
+  const a = Math.abs(n);
+  const [div, unit] = a >= 1e9 ? [1e9, 'G'] : a >= 1e6 ? [1e6, 'M'] : a >= 1e3 ? [1e3, 'k'] : [1, ''];
+  let decimals = div === 1 ? 0 : a / div >= 100 ? 0 : 1;
+  if (step !== undefined && div > 1) decimals = Math.min(6, Math.max(decimals, Math.ceil(Math.log10(div / step) - 1e-9)));
+  return `${(n / div).toFixed(decimals)}${unit}`;
+}

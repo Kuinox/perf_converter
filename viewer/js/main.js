@@ -1,6 +1,6 @@
 import { ReportData, FLAG_ENTRY, FLAG_JIT } from './data.js';
 import { Timeline } from './timeline.js';
-import { escapeHtml, formatDuration, shortName } from './format.js';
+import { escapeHtml, formatCount, formatDuration, shortName } from './format.js';
 import { connectAgent } from './agent.js';
 
 const $ = selector => document.querySelector(selector);
@@ -23,7 +23,13 @@ async function main() {
   timeline = new Timeline($('#timeline'), data, {
     onSelect: showDetails,
     onHover: showTooltip,
-    onStats: s => { $('#stats').textContent = `${formatDuration(timeline.t1 - timeline.t0)} · ${formatDuration(timeline.nsPerPx())}/px · ${s.rects.toLocaleString()} rects in ${s.buildMs.toFixed(1)} ms`; },
+    onStats: s => {
+      const span = timeline.axis === 'time'
+        ? `${formatDuration(timeline.t1 - timeline.t0)} · ${formatDuration(timeline.nsPerPx())}/px`
+        : `${formatCount(timeline.t1 - timeline.t0)} insn · ${timeline.nsPerPx() < 10 ? timeline.nsPerPx().toFixed(2) : formatCount(timeline.nsPerPx())} insn/px`;
+      $('#stats').textContent = `${span} · ${s.rects.toLocaleString()} rects in ${s.buildMs.toFixed(1)} ms`;
+    },
+    onAxisChanged: axis => { for (const b of document.querySelectorAll('[data-axis]')) b.classList.toggle('active', b.dataset.axis === axis); },
     onViewChanged: () => { agent?.viewChanged(); scheduleHash(); },
     onEscape: () => { $('#search').value = ''; $('#search-count').textContent = ''; },
   });
@@ -35,6 +41,9 @@ async function main() {
   setupMarkers();
   setupSplitter();
   $('#fit').onclick = () => timeline.fitAll();
+  for (const b of document.querySelectorAll('[data-axis]')) b.onclick = () => timeline.setAxis(b.dataset.axis);
+  if (!data.maxInstructions) document.querySelector('[data-axis=instructions]').disabled = true;
+  $('#show-counts').onchange = e => { timeline.showInstructionCounts = e.target.checked; timeline.invalidate(); };
   $('#help-button').onclick = () => $('#help').classList.toggle('hidden');
   window.addEventListener('keydown', e => {
     if (e.key === '/' && document.activeElement !== $('#search')) { e.preventDefault(); $('#search').focus(); }
@@ -92,16 +101,19 @@ function highlightPattern(text) {
 
 function showTooltip(hit, x, y) {
   const tip = $('#tooltip');
-  if (!hit || hit.header || (hit.frameId === undefined && !hit.lane)) { tip.classList.add('hidden'); return; }
+  if (!hit || hit.header || (hit.frameId === undefined && !hit.lane && !hit.cpuState)) { tip.classList.add('hidden'); return; }
   let html;
-  if (hit.lane) {
+  if (hit.cpuState) {
+    html = `<b>${escapeHtml(STATE_TEXT[hit.kind]?.[0] ?? hit.kind)}</b> · ${formatDuration(hit.end - hit.start)}${hit.cpu !== null && hit.cpu !== undefined ? ` · cpu ${hit.cpu}` : ''}<br><span class="muted">${escapeHtml(STATE_TEXT[hit.kind]?.[1] ?? '')}</span>`;
+  } else if (hit.lane) {
     const name = hit.name !== undefined ? shortName(data.names[hit.name]) : 'code';
     html = `<b>${escapeHtml(name)}</b><br>`;
     if (hit.instruction) html += `<span class="mono">0x${hit.instruction.address.toString(16)}  ${escapeHtml(hit.instruction.text)}</span><br>`;
     html += `<span class="muted">block of ${hit.instruction?.count ?? '?'} instructions · ${formatDuration(hit.end - hit.start)} · branch #${hit.branchIndex.toLocaleString()}</span>`;
   } else {
     const flags = [hit.flags & FLAG_JIT ? 'managed' : 'native', hit.flags & FLAG_ENTRY ? 'call' : 'continuation'];
-    html = `<b>${escapeHtml(shortName(data.names[hit.name]))}</b><br>${formatDuration(hit.duration)} <span class="muted">· depth ${hit.depth} · ${flags.join(' · ')}${hit.endReason !== 'return' ? ` · ends: ${hit.endReason}` : ''}</span>`;
+    const counts = hit.instructions ? ` · ${formatCount(hit.instructions)} insn (self ${formatCount(hit.selfInstructions)})${hit.cycles ? ` · IPC ${(hit.instructions / hit.cycles).toFixed(2)}` : ''}` : '';
+    html = `<b>${escapeHtml(shortName(data.names[hit.name]))}</b><br>${formatDuration(hit.duration)}${counts} <span class="muted">· depth ${hit.depth} · ${flags.join(' · ')}${hit.endReason !== 'return' ? ` · ends: ${hit.endReason}` : ''}</span>`;
   }
   tip.innerHTML = html;
   tip.classList.remove('hidden');
@@ -117,6 +129,7 @@ function showDetails(entry) {
   if (!entry) { el.innerHTML = '<p class="muted">Click a frame or an instruction.</p>'; return; }
   selectTab('details');
   if (entry.lane) { showInstructionDetails(entry); return; }
+  if (entry.cpuState) { showCpuStateDetails(entry); return; }
 
   const name = data.names[entry.name];
   data.loadLocations();
@@ -152,6 +165,8 @@ function showDetails(entry) {
       <dt>Module</dt><dd class="mono">${escapeHtml(location.dso || '–')}</dd>
       ${location.file ? `<dt>Source</dt><dd class="mono">${escapeHtml(location.file)}:${location.line}</dd>` : ''}
       <dt>Entry offset</dt><dd>+0x${location.offset.toString(16)}</dd>` : ''}
+      ${entry.instructions ? `<dt>Instructions</dt><dd>${entry.instructions.toLocaleString()} <span class="muted">(self ${Math.round(entry.selfInstructions).toLocaleString()}, exact)</span></dd>` : ''}
+      ${entry.cycles ? `<dt>Cycles</dt><dd>${Math.round(entry.cycles).toLocaleString()} <span class="muted">· IPC ${(entry.instructions / entry.cycles).toFixed(2)} · from perf: estimated from timing packets unless recorded with --cycle-accurate</span></dd>` : ''}
       <dt>Frame id</dt><dd class="mono">${entry.frameId}</dd>
       ${profileRow ? `<dt>All calls</dt><dd>${profileRow[1].toLocaleString()} calls · self ${formatDuration(profileRow[3])} · total ${formatDuration(profileRow[4])}</dd>` : ''}
     </dl>
@@ -160,16 +175,19 @@ function showDetails(entry) {
       <button data-act="highlight">Highlight all calls</button>
       <button data-act="sql">Copy SQL</button>
       <button data-act="ask">Ask agent</button>
+      ${entry.branchCount ? `<button data-act="code">Executed instructions</button>` : ''}
     </div>
+    <div id="executed"></div>
     <h3>Call path</h3>
     <ul class="list path">${path.map(f => `<li data-frame="${f.frameId}" style="--depth:${f.depth}"><span class="n">${escapeHtml(shortName(data.names[f.name]))}</span><span class="d">${formatDuration(f.duration)}</span></li>`).join('') || '<li class="muted">root</li>'}</ul>
     <h3>Callees (${children.length.toLocaleString()} calls visible at this zoom)</h3>
     <ul class="list children">${groups.map(g => `<li data-child="${g.name}"><span class="n">${escapeHtml(shortName(data.names[g.name]))}</span><span class="d">${g.count}× · ${formatDuration(g.time)}</span></li>`).join('') || '<li class="muted">none visible (zoom in to load short calls)</li>'}</ul>`;
 
   const frames = new Map([...path, ...children].map(f => [String(f.frameId), f]));
-  el.querySelectorAll('[data-frame]').forEach(li => li.onclick = () => { const f = frames.get(li.dataset.frame); timeline.select(f); timeline.zoomTo(f.start, f.start + f.duration); });
-  el.querySelectorAll('[data-child]').forEach(li => li.onclick = () => { const g = byName.get(Number(li.dataset.child)); timeline.select(g.first); timeline.zoomTo(g.first.start, g.first.start + g.first.duration); timeline.scrollToTrack(g.first.tid, g.first.depth); });
-  el.querySelector('[data-act=zoom]').onclick = () => timeline.zoomTo(entry.start, end);
+  el.querySelectorAll('[data-frame]').forEach(li => li.onclick = () => { const f = frames.get(li.dataset.frame); timeline.select(f); timeline.zoomToEntry(f); });
+  el.querySelectorAll('[data-child]').forEach(li => li.onclick = () => { const g = byName.get(Number(li.dataset.child)); timeline.select(g.first); timeline.zoomToEntry(g.first); timeline.scrollToTrack(g.first.tid, g.first.depth); });
+  el.querySelector('[data-act=zoom]').onclick = () => timeline.zoomToEntry(entry);
+  el.querySelector('[data-act=code]')?.addEventListener('click', () => showExecuted(entry));
   el.querySelector('[data-act=highlight]').onclick = () => { $('#search').value = shortName(name); highlightPattern(shortName(name)); };
   el.querySelector('[data-act=sql]').onclick = () => navigator.clipboard?.writeText(`SELECT * FROM frames WHERE frame_id = ${entry.frameId};`).catch(() => prompt("SQL", `SELECT * FROM frames WHERE frame_id = ${entry.frameId};`));
   el.querySelector('[data-act=ask]').onclick = () => { selectTab('agent'); $('#agent-input').value = `About ${shortName(name)} (frame ${entry.frameId}): `; $('#agent-input').focus(); };
@@ -192,6 +210,111 @@ function showInstructionDetails(entry) {
     <p class="muted">Instructions run in this order between two taken branches; their times are spread evenly over the block.</p>`;
 }
 
+const STATE_TEXT = {
+  interrupt: ['Interrupt / fault', 'The user-space trace stopped asynchronously: a hardware interrupt, timer tick or page fault was handled by the kernel, then the thread resumed where it was.'],
+  syscall: ['System call', 'The thread called into the kernel; user-space tracing pauses until the call returns.'],
+  kernel: ['In the kernel', 'The user-space trace stopped and resumed (kernel entry of an unknown kind).'],
+  preempted: ['Off CPU: preempted', 'The scheduler switched the thread out while it was still runnable (time slice used up or a higher-priority task).'],
+  blocked: ['Off CPU: blocked', 'The thread gave up the CPU itself: waiting on a lock, sleep, I/O or another thread.'],
+};
+
+function showCpuStateDetails(entry) {
+  const [title, text] = STATE_TEXT[entry.kind] ?? [entry.kind, ''];
+  const states = data.cpuStates.get(entry.tid) ?? [];
+  const same = states.filter(s => s[3] === entry.kind);
+  const total = same.reduce((sum, s) => sum + (s[2] - s[1]), 0);
+  $('#tab-details').innerHTML = `
+    <h2 class="title">${escapeHtml(title)}</h2>
+    <p class="muted">${escapeHtml(text)}</p>
+    <dl class="kv">
+      <dt>Duration</dt><dd>${formatDuration(entry.end - entry.start)}</dd>
+      <dt>Start</dt><dd>${(entry.start / 1e6).toFixed(6)} ms</dd>
+      <dt>Thread</dt><dd>${escapeHtml(entry.track.thread.name)} ${entry.tid}</dd>
+      ${entry.cpu !== null && entry.cpu !== undefined ? `<dt>CPU</dt><dd>${entry.cpu}</dd>` : ''}
+      <dt>On this thread</dt><dd>${same.length.toLocaleString()} × ${escapeHtml(title.toLowerCase())}, ${formatDuration(total)} in total</dd>
+    </dl>
+    <div class="actions"><button data-act="zoom">Zoom (F)</button></div>`;
+  $('#tab-details [data-act=zoom]').onclick = () => timeline.zoomToEntry(entry);
+}
+
+/**
+ * The instruction stream executed during a frame, from its branch records: consecutive runs of the same code
+ * block (a loop body) are collapsed into one line with a repeat count; click a line to see its instructions.
+ */
+async function showExecuted(entry) {
+  const box = $('#executed');
+  const thread = entry.thread;
+  const limit = 400000;
+  const count = Math.min(entry.branchCount, limit);
+  box.innerHTML = `<h3>Executed instructions</h3><p class="muted">Loading ${count.toLocaleString()} branches…</p>`;
+  await data.codePromise ?? data.loadCode();
+  if (!data.code) { await new Promise(r => setTimeout(r, 300)); data.loadCode(); await data.codePromise; }
+  const code = data.code;
+  const size = thread.branchChunkSize;
+  const blocks = new Uint32Array(count);
+  for (let b = entry.firstBranch, n = 0; b < entry.firstBranch + count;) {
+    const c = Math.floor(b / size);
+    const chunk = await data.branchChunkAsync(thread, c);
+    const end = Math.min(entry.firstBranch + count, (c + 1) * size);
+    for (; b < end; b++) blocks[n++] = chunk.u32[(b - c * size) * 4 + 2];
+  }
+  if (timeline.selection !== entry) return;
+  const runs = collapseLoops(blocks);
+  const insnOf = block => (block ? code.count(block) : 1);
+  const nameOf = block => (block ? shortName(data.names[code.name(block)]) : 'unknown code');
+  const shown = runs.slice(0, 3000);
+  const line = (r, i) => {
+    const perIteration = r.pattern.reduce((sum, block) => sum + insnOf(block), 0);
+    const names = [...new Set(r.pattern.map(nameOf))];
+    const label = r.pattern.length === 1 ? names[0] : `loop: ${names.join(' → ')}`;
+    const where = r.pattern.length === 1 && r.pattern[0] ? ` · 0x${code.address(r.pattern[0]).toString(16)}` : ` · ${r.pattern.length} blocks`;
+    return `<li data-run="${i}"><span class="n">${r.repeat > 1 ? `<b>×${r.repeat.toLocaleString()}</b> ` : ''}${escapeHtml(label)}</span><span class="d">${perIteration} insn${r.repeat > 1 ? '/iter' : ''}${where}</span></li>`;
+  };
+  const executed = runs.reduce((sum, r) => sum + r.repeat * r.pattern.reduce((s2, block) => s2 + insnOf(block), 0), 0);
+  box.innerHTML = `<h3>Executed instructions</h3>
+    <p class="muted">${executed.toLocaleString()} instructions${entry.branchCount > limit ? ` (first ${limit.toLocaleString()} branches)` : ''}, in execution order. Each line is a straight-line block between two branches; repeated sequences (loops) are collapsed into one line. Click a line for its disassembly.</p>
+    <ul class="list executed">${shown.map(line).join('')}</ul>${runs.length > shown.length ? `<p class="muted">… ${(runs.length - shown.length).toLocaleString()} more lines</p>` : ''}`;
+  box.querySelector('.executed').onclick = e => {
+    const li = e.target.closest('li');
+    if (!li) return;
+    const open = li.nextElementSibling?.classList.contains('disasm');
+    box.querySelectorAll('.disasm').forEach(d => d.remove());
+    if (open) return;
+    const r = shown[Number(li.dataset.run)];
+    const lines = [];
+    for (const block of r.pattern) {
+      if (!block) { lines.push('  (code not available)'); continue; }
+      if (r.pattern.length > 1) lines.push(`; ${nameOf(block)}`);
+      const first = code.first(block), n = code.count(block), base = code.address(block);
+      for (let k = 0; k < n; k++) lines.push(`${(base + code.insnU16[(first + k) * 4]).toString(16).padStart(12, ' ')}  ${code.text[code.insnU32[(first + k) * 2 + 1]]}`);
+    }
+    const pre = document.createElement('pre');
+    pre.className = 'code disasm';
+    pre.textContent = lines.join('\n');
+    li.after(pre);
+  };
+}
+
+/** Greedy run-length encoding of a block sequence, detecting repeated patterns of up to 8 blocks (loop bodies). */
+function collapseLoops(blocks) {
+  const runs = [];
+  const n = blocks.length;
+  for (let i = 0; i < n;) {
+    let bestPeriod = 1, bestRepeat = 1;
+    for (let period = 1; period <= 8 && i + 2 * period <= n; period++) {
+      let repeat = 1;
+      outer: while (i + (repeat + 1) * period <= n) {
+        for (let k = 0; k < period; k++) if (blocks[i + k] !== blocks[i + repeat * period + k]) break outer;
+        repeat++;
+      }
+      if (repeat >= 2 && repeat * period > bestRepeat * bestPeriod) { bestPeriod = period; bestRepeat = repeat; }
+    }
+    runs.push({ pattern: Array.from(blocks.subarray(i, i + bestPeriod)), repeat: bestRepeat });
+    i += bestPeriod * bestRepeat;
+  }
+  return runs;
+}
+
 // ----- functions -----
 
 function setupFunctions() {
@@ -212,7 +335,7 @@ function setupFunctions() {
     timeline.setHighlight([row.id], row.short);
     $('#search').value = '';
     $('#search-count').textContent = `highlighting ${row.short}`;
-    timeline.zoomTo(row.maxStart, row.maxStart + row.max, row.maxTid);
+    timeline.zoomToTime(row.maxStart, row.maxStart + row.max, row.maxTid);
     render();
   };
   document.querySelectorAll('.function-table th').forEach(th => th.onclick = () => { sort = th.dataset.sort; render(); });
@@ -235,8 +358,8 @@ function setupMarkers() {
     ${losses.length ? `<h3>Buffer losses</h3><ul class="list" id="loss-list">${losses.slice(0, 500).map((e, i) => `<li data-i="${i}"><span class="n mono">${(e[1] / 1e6).toFixed(6)} ms · tid ${e[0]} · cpu ${e[2]}</span></li>`).join('')}</ul>` : ''}
     <h3>About times</h3>
     <p class="muted">Intel PT only timestamps every few hundred nanoseconds unless recorded with --cycle-accurate. The viewer spreads the branches between two timing updates evenly over that interval (weighted by instruction count), so sub-microsecond durations are estimates; ordering is exact.</p>`;
-  $('#error-list')?.addEventListener('click', e => { const li = e.target.closest('li'); if (!li) return; const m = errors[Number(li.dataset.i)]; timeline.zoomTo(m[1] - 2000, m[1] + 2000, m[0]); });
-  $('#loss-list')?.addEventListener('click', e => { const li = e.target.closest('li'); if (!li) return; const m = losses[Number(li.dataset.i)]; timeline.zoomTo(m[1] - 20000, m[1] + 20000, m[0]); });
+  $('#error-list')?.addEventListener('click', e => { const li = e.target.closest('li'); if (!li) return; const m = errors[Number(li.dataset.i)]; timeline.zoomToTime(m[1] - 2000, m[1] + 2000, m[0]); });
+  $('#loss-list')?.addEventListener('click', e => { const li = e.target.closest('li'); if (!li) return; const m = losses[Number(li.dataset.i)]; timeline.zoomToTime(m[1] - 20000, m[1] + 20000, m[0]); });
 }
 
 // ----- layout -----

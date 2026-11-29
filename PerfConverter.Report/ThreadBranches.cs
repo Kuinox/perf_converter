@@ -31,6 +31,14 @@ sealed class ThreadBranches
     public double[] VirtualTime = [];
     public long[] ChunkOffsets = [];
     public double[] ChunkStarts = [];
+    public double[] ChunkInstructions = [];
+    public ulong[] Cycles = [];
+
+    /// <summary>Instructions executed on the thread before branch i (exact; length Count + 1).</summary>
+    public double[] InstructionBefore = [];
+
+    /// <summary>Cycles before branch i (from cycle-accurate packets; all zero otherwise).</summary>
+    public double[] CyclesBefore = [];
 
     public static ThreadBranches Read(string path, uint pid, uint tid)
     {
@@ -48,6 +56,7 @@ sealed class ThreadBranches
                    TraceSampleRowSchema.Projection.Addr |
                    TraceSampleRowSchema.Projection.IpLocationId |
                    TraceSampleRowSchema.Projection.AddressLocationId |
+                   TraceSampleRowSchema.Projection.CycCnt |
                    TraceSampleRowSchema.Projection.IpComm))
         {
             foreach (var row in reader)
@@ -66,6 +75,7 @@ sealed class ThreadBranches
                 branches.Address[i] = row.Addr;
                 branches.IpLocation[i] = (uint)row.IpLocationId;
                 branches.AddressLocation[i] = (uint)row.AddressLocationId;
+                branches.Cycles[i] = row.CycCnt;
                 if (branches.Comm.Length == 0 && !row.IpComm.IsNull && !row.IpComm.Value.IsEmpty)
                     branches.Comm = Encoding.UTF8.GetString(row.IpComm.Value);
             }
@@ -83,6 +93,7 @@ sealed class ThreadBranches
         Array.Resize(ref Address, capacity);
         Array.Resize(ref IpLocation, capacity);
         Array.Resize(ref AddressLocation, capacity);
+        Array.Resize(ref Cycles, capacity);
     }
 
     /// <summary>Index of the branch with this trace id (ids are increasing), or the nearest one before it.</summary>
@@ -107,6 +118,42 @@ sealed class ThreadBranches
                 index--;
 
         return index >= Count ? (Count == 0 ? rawTime : VirtualTime[Count - 1]) : VirtualTime[index];
+    }
+
+    /// <summary>Prefix sums of executed instructions and cycles (instruction count of the block after each branch).</summary>
+    public void ComputeInstructionPositions(Func<int, int> instructionsAfter)
+    {
+        InstructionBefore = new double[Count + 1];
+        CyclesBefore = new double[Count + 1];
+        for (var i = 0; i < Count; i++)
+        {
+            InstructionBefore[i + 1] = InstructionBefore[i] + instructionsAfter(i);
+            // perf's cyc_cnt on a sample = cycles since the previous sample that had a count.
+            CyclesBefore[i + 1] = CyclesBefore[i] + (i + 1 < Count ? Cycles[i + 1] : 0);
+        }
+    }
+
+    /// <summary>
+    /// Viewer time of an arbitrary raw perf timestamp (an event between branches, e.g. a context switch):
+    /// the virtual time of the last branch at or before it, plus the raw time elapsed since, capped at the next branch.
+    /// Returns (time, index of that branch or -1).
+    /// </summary>
+    public (double Time, int Branch) MapRawTime(ulong rawTime, ulong origin)
+    {
+        var index = Array.BinarySearch(Time, 0, Count, rawTime);
+        if (index < 0)
+            index = ~index - 1;
+        else
+            while (index + 1 < Count && Time[index + 1] == rawTime)
+                index++;
+
+        if (index < 0)
+            return (rawTime - (double)origin, -1);
+
+        var time = VirtualTime[index] + (rawTime - Time[index]);
+        if (index + 1 < Count)
+            time = Math.Min(time, VirtualTime[index + 1]);
+        return (time, index);
     }
 
     /// <param name="weight">Relative duration of the code executed after branch i (before branch i+1).</param>

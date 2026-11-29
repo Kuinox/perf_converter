@@ -72,7 +72,7 @@ export async function connectAgent({ data, timeline, showDetails, selectTab, $, 
     const command = JSON.parse(event.data);
     switch (command.type) {
       case 'message': add('agent', command.text); break;
-      case 'goto': timeline.zoomTo(command.start, command.end, command.tid); break;
+      case 'goto': timeline.zoomToTime(command.start, command.end, command.tid); break;
       case 'highlight': $('#search').value = command.pattern ?? ''; highlightPattern(command.pattern ?? ''); break;
       case 'annotate':
         timeline.annotations.push({ tid: command.tid, start: command.start, end: command.end ?? command.start, text: command.text });
@@ -88,7 +88,7 @@ export async function connectAgent({ data, timeline, showDetails, selectTab, $, 
 
   /** Select a frame the agent named: zoom there, then pick it once its block is loaded. */
   function selectFrame(command) {
-    timeline.zoomTo(command.start, command.start + Math.max(command.duration, 1), command.tid);
+    timeline.zoomToTime(command.start, command.start + Math.max(command.duration, 1), command.tid);
     timeline.scrollToTrack(command.tid, command.depth ?? 0);
     let tries = 0;
     const attempt = () => {

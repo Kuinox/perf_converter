@@ -18,16 +18,17 @@ static class QueryKit
         var hasLocations = File.Exists(Path.Combine(outputDirectory, "source_locations.parquet"));
         var hasAuxLoss = File.Exists(Path.Combine(outputDirectory, "aux_loss.parquet"));
         var hasDecodeErrors = File.Exists(Path.Combine(outputDirectory, DecodeErrorWriter.FileName));
+        var hasSwitches = File.Exists(Path.Combine(outputDirectory, SwitchEventWriter.FileName));
 
         File.WriteAllText(
             Path.Combine(outputDirectory, ViewsFileName),
-            BuildViews(hasBranches, hasInstructions, hasFrames, hasLocations, hasAuxLoss, hasDecodeErrors));
+            BuildViews(hasBranches, hasInstructions, hasFrames, hasLocations, hasAuxLoss, hasDecodeErrors, hasSwitches));
         File.WriteAllText(
             Path.Combine(outputDirectory, ReadmeFileName),
             Readme.Replace("{SOURCE}", sourcePerfData, StringComparison.Ordinal));
     }
 
-    static string BuildViews(bool hasBranches, bool hasInstructions, bool hasFrames, bool hasLocations, bool hasAuxLoss, bool hasDecodeErrors)
+    static string BuildViews(bool hasBranches, bool hasInstructions, bool hasFrames, bool hasLocations, bool hasAuxLoss, bool hasDecodeErrors, bool hasSwitches)
     {
         var sql = new System.Text.StringBuilder();
         sql.AppendLine("""
@@ -216,6 +217,24 @@ static class QueryKit
                 """);
         }
 
+        if (hasSwitches)
+        {
+            sql.AppendLine("""
+
+                -- Context switches (perf record --switch-events) and the resulting off-CPU intervals per thread.
+                CREATE OR REPLACE VIEW context_switches AS
+                SELECT time, pid, tid, cpu, "out" = 1 AS switched_out, preempt = 1 AS preempted FROM 'switches.parquet';
+
+                CREATE OR REPLACE VIEW off_cpu AS
+                SELECT tid, cpu, time AS start_time, next_in AS end_time, next_in - time AS duration_ns,
+                       CASE WHEN preempted THEN 'preempted' ELSE 'blocked' END AS reason
+                FROM (SELECT *, lead(time) OVER (PARTITION BY tid ORDER BY time) AS next_in,
+                             lead(switched_out) OVER (PARTITION BY tid ORDER BY time) AS next_out
+                      FROM context_switches)
+                WHERE switched_out AND next_out = false;
+                """);
+        }
+
         return sql.ToString();
     }
 
@@ -248,6 +267,7 @@ static class QueryKit
         | `instructions` | executed instruction (only if converted with `--instructions`) | `tid`, `seq`, `time`, `ip`, `symbol` |
         | `locations` | distinct code address | `location_id`, `symbol`, `method`, `jit_tier`, `dso`, `is_jit`, `source_file`, `source_line` |
         | `aux_loss` | trace-buffer overflow | `time`, `tid`, `cpu` — trace data is missing around these times |
+        | `off_cpu`, `context_switches` | interval the thread was off the CPU / switch event | `tid`, `start_time`, `duration_ns`, `reason` (preempted, blocked) |
         | `decode_errors` | Intel PT decoder error | `time`, `tid`, `ip`, `code`, `message` — trace is missing after each until the decoder resyncs |
 
         Notes:

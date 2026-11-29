@@ -19,7 +19,8 @@ sealed class CodeBlocks(LocationTable locations, TextWriter log)
     const int MaxBlockBytes = 1 << 16;
     const int MaxInstructions = 4096;
 
-    readonly Dictionary<(ulong Start, ulong End), int> _blockIds = [];
+    // Keyed by module too: addresses are absolute, but a module can be unmapped and another mapped at its place.
+    readonly Dictionary<(int Dso, ulong Start, ulong End), int> _blockIds = [];
     readonly List<Block> _blocks = [new Block(0, 0, 0, 0, 0)]; // 0 = unknown
     readonly List<(ushort Offset, byte Length, byte Kind, int Text)> _instructions = [];
     readonly StringTable _texts = new();
@@ -44,10 +45,12 @@ sealed class CodeBlocks(LocationTable locations, TextWriter log)
             if (start == 0 || end < start || end - start > MaxBlockBytes)
                 continue;
 
-            if (!_blockIds.TryGetValue((start, end), out var id))
+            var startLocation = (int)branches.AddressLocation[i];
+            var dso = startLocation > 0 && startLocation < locations.Count ? locations.DsoId[startLocation] : -1;
+            if (!_blockIds.TryGetValue((dso, start, end), out var id))
             {
-                id = Disassemble(start, end, (int)branches.AddressLocation[i], (int)branches.IpLocation[i + 1]);
-                _blockIds[(start, end)] = id;
+                id = Disassemble(start, end, startLocation, (int)branches.IpLocation[i + 1]);
+                _blockIds[(dso, start, end)] = id;
             }
 
             ids[i] = id;
