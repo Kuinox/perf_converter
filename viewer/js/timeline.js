@@ -350,7 +350,7 @@ export class Timeline {
             r.push(x, y, w, ROW - 1, color, style);
             rects++;
             this.visible.push(frames, i, track);
-            if (w >= LABEL_MIN_PX) labels.push({ x, y, w, name, dim: style === 2, count: this.showInstructionCounts && frames.s64 ? frames.s64[i * 4 + 1] : 0 });
+            if (w >= LABEL_MIN_PX) labels.push({ x, y, w, name, dim: style === 2, time: frames.f64[i * 4 + 1], count: this.showInstructionCounts && frames.s64 ? frames.s64[i * 4 + 1] : 0 });
           }
         }
       }
@@ -480,11 +480,17 @@ export class Timeline {
       if (text === undefined) {
         let variants = this.labelCache.get(label.name);
         if (!variants) { variants = labelVariants(this.data.names[label.name]); this.labelCache.set(label.name, variants); }
+        // Name, then duration, then instruction count; drop the count first, then the duration, when space runs out.
         text = undefined;
-        if (label.count) {
-          const suffix = ` · ${formatCount(label.count)} insn`;
-          const withCount = variants.find(v => v.length + suffix.length <= maxChars);
-          if (withCount) text = withCount + suffix;
+        const suffixes = [];
+        if (label.time !== undefined) {
+          const time = ` · ${formatDuration(label.time)}`;
+          if (label.count) suffixes.push(`${time} · ${formatCount(label.count)} insn`);
+          suffixes.push(time);
+        }
+        for (const suffix of suffixes) {
+          const fit = variants.find(v => v.length + suffix.length <= maxChars);
+          if (fit) { text = fit + suffix; break; }
         }
         text ??= variants.find(v => v.length <= maxChars) ?? variants[2];
       }
