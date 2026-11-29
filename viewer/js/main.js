@@ -171,7 +171,7 @@ function showDetails(entry) {
   el.querySelectorAll('[data-child]').forEach(li => li.onclick = () => { const g = byName.get(Number(li.dataset.child)); timeline.select(g.first); timeline.zoomTo(g.first.start, g.first.start + g.first.duration); timeline.scrollToTrack(g.first.tid, g.first.depth); });
   el.querySelector('[data-act=zoom]').onclick = () => timeline.zoomTo(entry.start, end);
   el.querySelector('[data-act=highlight]').onclick = () => { $('#search').value = shortName(name); highlightPattern(shortName(name)); };
-  el.querySelector('[data-act=sql]').onclick = () => navigator.clipboard?.writeText(`SELECT * FROM frames WHERE frame_id = ${entry.frameId};`);
+  el.querySelector('[data-act=sql]').onclick = () => navigator.clipboard?.writeText(`SELECT * FROM frames WHERE frame_id = ${entry.frameId};`).catch(() => prompt("SQL", `SELECT * FROM frames WHERE frame_id = ${entry.frameId};`));
   el.querySelector('[data-act=ask]').onclick = () => { selectTab('agent'); $('#agent-input').value = `About ${shortName(name)} (frame ${entry.frameId}): `; $('#agent-input').focus(); };
   if (!data.locations) data.locationsPromise?.then(() => { if (timeline.selection === entry) showDetails(entry); });
 }
@@ -256,7 +256,10 @@ function setupSplitter() {
 let hashTimer;
 function scheduleHash() {
   clearTimeout(hashTimer);
-  hashTimer = setTimeout(() => history.replaceState(null, '', `#t=${timeline.t0.toFixed(3)},${timeline.t1.toFixed(3)}`), 300);
+  hashTimer = setTimeout(() => {
+    // Throws in sandboxed iframes (opaque origin): the URL state is a convenience only.
+    try { history.replaceState(null, '', `#t=${timeline.t0.toFixed(3)},${timeline.t1.toFixed(3)}`); } catch { /* ignore */ }
+  }, 300);
 }
 
 function restoreHash() {

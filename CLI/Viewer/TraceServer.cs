@@ -45,6 +45,26 @@ sealed class TraceServer : IAsyncDisposable
         builder.WebHost.UseUrls($"http://{(publicBind ? "0.0.0.0" : "127.0.0.1")}:{port}");
         _app = builder.Build();
 
+        // The viewer may be embedded in a sandboxed iframe (origin "null", e.g. behind a reverse proxy that serves
+        // apps that way): module scripts, fetch() with Range, POSTs and EventSource are then cross-origin requests.
+        // The server only serves a local trace report, so allowing any origin is fine.
+        _app.Use(async (context, next) =>
+        {
+            var headers = context.Response.Headers;
+            headers.AccessControlAllowOrigin = "*";
+            headers.AccessControlExposeHeaders = "Content-Range, Content-Length, Accept-Ranges";
+            if (HttpMethods.IsOptions(context.Request.Method))
+            {
+                headers.AccessControlAllowMethods = "GET, POST, OPTIONS";
+                headers.AccessControlAllowHeaders = context.Request.Headers.AccessControlRequestHeaders.ToString() is { Length: > 0 } requested ? requested : "Range, Content-Type";
+                headers.AccessControlMaxAge = "86400";
+                context.Response.StatusCode = StatusCodes.Status204NoContent;
+                return;
+            }
+
+            await next(context);
+        });
+
         _app.MapGet("/api/info", () => Results.Json(new JsonObject
         {
             ["live"] = true,
