@@ -105,7 +105,7 @@ function showTooltip(hit, x, y) {
   if (!hit || hit.header || (hit.frameId === undefined && !hit.lane && !hit.cpuState)) { tip.classList.add('hidden'); return; }
   let html;
   if (hit.cpuState) {
-    html = `<b>${escapeHtml(STATE_TEXT[hit.kind]?.[0] ?? hit.kind)}</b> · ${formatDuration(hit.end - hit.start)}${hit.cpu !== null && hit.cpu !== undefined ? ` · cpu ${hit.cpu}` : ''}<br><span class="muted">${escapeHtml(STATE_TEXT[hit.kind]?.[1] ?? '')}</span>`;
+    html = `<b>${escapeHtml(STATE_TEXT[hit.kind]?.[0] ?? hit.kind)}</b>${hit.handler ? ` <span class="mono">${escapeHtml(hit.handler)}</span>` : ''} · ${formatDuration(hit.end - hit.start)}${hit.cpu !== null && hit.cpu !== undefined ? ` · cpu ${hit.cpu}` : ''}<br><span class="muted">${escapeHtml(STATE_TEXT[hit.kind]?.[1] ?? '')}</span>`;
   } else if (hit.lane) {
     const name = hit.name !== undefined ? shortName(data.names[hit.name]) : 'code';
     html = `<b>${escapeHtml(name)}</b><br>`;
@@ -215,8 +215,15 @@ function showInstructionDetails(entry) {
 }
 
 const STATE_TEXT = {
+  'page fault': ['Page fault', 'The thread touched memory that was not mapped yet (first touch of a page, copy-on-write, file-backed page): the kernel fault handler mapped it, then the instruction ran again.'],
+  'timer interrupt': ['Timer interrupt', 'The local APIC timer fired (scheduler tick, timers, hrtimer): the kernel ran its handlers on this thread\'s time, possibly deciding to preempt it.'],
+  'device interrupt': ['Device interrupt', 'A hardware device (network, disk, …) raised an interrupt that this CPU handled while running the thread.'],
+  IPI: ['Inter-processor interrupt', 'Another CPU asked this one to do something (reschedule, run a function, TLB shootdown).'],
+  'return to user': ['Kernel exit', 'The trace resumed inside the kernel on its way back to user space (after an interrupt or a context switch it did not see the start of).'],
+  'context switch': ['Scheduled back in', 'The thread was just switched back onto the CPU: kernel scheduler code before it returns to user space.'],
+  exception: ['CPU exception', 'A CPU exception other than a page fault was handled by the kernel.'],
   lost: ['Trace lost (decode error)', 'Intel PT decoding failed here and resumed at the next sync point: branches, calls and instructions in this window are missing. The window spans from the last branch decoded before the error to the first one after it.'],
-  interrupt: ['Interrupt / fault', 'The user-space trace stopped asynchronously: a hardware interrupt, timer tick or page fault was handled by the kernel, then the thread resumed where it was.'],
+  interrupt: ['Interrupt / fault', 'The user-space trace stopped asynchronously: a hardware interrupt, timer tick or page fault was handled by the kernel, then the thread resumed where it was. Its cause is not in the trace: record with --kernel (root) to see the kernel handler and what it did.'],
   syscall: ['System call', 'The thread called into the kernel; user-space tracing pauses until the call returns.'],
   kernel: ['In the kernel', 'The user-space trace stopped and resumed (kernel entry of an unknown kind).'],
   preempted: ['Off CPU: preempted', 'The scheduler switched the thread out while it was still runnable (time slice used up or a higher-priority task).'],
@@ -235,6 +242,7 @@ function showCpuStateDetails(entry) {
       <dt>Duration</dt><dd>${formatDuration(entry.end - entry.start)}</dd>
       <dt>Start</dt><dd>${(entry.start / 1e6).toFixed(6)} ms</dd>
       <dt>Thread</dt><dd>${escapeHtml(entry.track.thread.name)} ${entry.tid}</dd>
+      ${entry.handler ? `<dt>Handler</dt><dd class="mono">${escapeHtml(entry.handler)}</dd>` : ''}
       ${entry.cpu !== null && entry.cpu !== undefined ? `<dt>CPU</dt><dd>${entry.cpu}</dd>` : ''}
       ${entry.kind === 'lost' ? `<dt>Lost</dt><dd>${formatDuration(entry.lostNs)} of trace (perf clock)</dd><dt>Error</dt><dd>${entry.code}: ${escapeHtml(entry.message)}</dd><dt>At</dt><dd class="mono">${escapeHtml(entry.ip)}</dd>`
         : `<dt>On this thread</dt><dd>${same.length.toLocaleString()} × ${escapeHtml(title.toLowerCase())}, ${formatDuration(total)} in total</dd>`}

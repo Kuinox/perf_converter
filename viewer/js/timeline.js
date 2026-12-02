@@ -26,6 +26,10 @@ const COLORS = {
 export const STATE_COLORS = {
   interrupt: pack(230, 80, 230), syscall: pack(232, 172, 60), kernel: pack(190, 130, 80),
   preempted: pack(150, 156, 168), blocked: pack(78, 98, 140), lost: pack(255, 40, 40),
+  // Causes, when the kernel was traced (record --kernel).
+  'page fault': pack(255, 120, 200), 'timer interrupt': pack(200, 90, 255), 'device interrupt': pack(160, 110, 255),
+  IPI: pack(120, 140, 255), exception: pack(255, 90, 140),
+  'return to user': pack(150, 110, 90), 'context switch': pack(120, 125, 135),
 };
 const LOST_SHADE = pack(255, 40, 40, 46);
 const OFF_CPU = new Set(['preempted', 'blocked']);
@@ -343,7 +347,7 @@ export class Timeline {
             const y = rowsTop + depth * ROW;
             const name = frames.u32[i * 8 + 4];
             let color = this.colors[name];
-            if (color === 0) color = this.colors[name] = colorFor(this.data.names[name], (frames.u8[i * 32 + 30] & FLAG_JIT) !== 0);
+            if (color === 0) color = this.colors[name] = colorFor(this.data.names[name], (frames.u8[i * 32 + 30] & FLAG_JIT) !== 0, (frames.u8[i * 32 + 30] & FLAG_KERNEL) !== 0);
             const frameId = frames.u32[i * 8 + 5];
             const selected = this.selection && this.selection.tid === thread.tid && this.selection.frameId === frameId;
             const style = selected ? 1 : (this.highlight && !this.highlight[name] ? 2 : 0);
@@ -585,7 +589,7 @@ export class Timeline {
       const color = STATE_COLORS[s[3]] ?? STATE_COLORS.kernel;
       this.renderer.push(x, stateTop + 1, w, STATE - 2, color);
       if (OFF_CPU.has(s[3]) && w > 2) this.renderer.push(x, rowsTop, w, rowsHeight, COLORS.offCpu);
-      if (w > 90) labels.push({ x, y: stateTop - 5, w, text: `${s[3]} ${formatDuration(b - a)}`, mono: true });
+      if (w > 90) labels.push({ x, y: stateTop - 5, w, text: `${s[3]}${s[6] ? ` (${s[6]})` : ''} ${formatDuration(b - a)}`, mono: true });
     }
   }
 
@@ -637,7 +641,7 @@ export class Timeline {
       if (d < bestDistance) { best = s; bestDistance = d; }
     }
     if (!best || bestDistance > slack) return { track, time: t };
-    return { cpuState: true, track, tid: track.thread.tid, kind: best[3], start: best[1], end: best[2], cpu: best[4], instruction: best[5] };
+    return { cpuState: true, track, tid: track.thread.tid, kind: best[3], start: best[1], end: best[2], cpu: best[4], instruction: best[5], handler: best[6] };
   }
 
   hitLane(track, x) {

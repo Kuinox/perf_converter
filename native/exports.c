@@ -1,3 +1,6 @@
+#define _GNU_SOURCE
+#include <dlfcn.h>
+
 struct perf_dlfilter_al;
 
 struct perf_dlfilter_fns_struct {
@@ -26,4 +29,16 @@ struct perf_dlfilter_fns_struct* get_perf_dlfilter_fns()
 __attribute__((visibility("default")))
 void dummy_force_export() {
     volatile void* p = &perf_dlfilter_fns;
+}
+
+// perf dlclose()s the dlfilter after 'stop'. A NativeAOT library cannot be unloaded: its runtime threads
+// (GC, thread pool, timers) may still run and would crash in unmapped code (intermittent SIGSEGV at exit).
+// Re-opening ourselves with RTLD_NODELETE keeps the library mapped until the process exits.
+__attribute__((visibility("default"), used))
+int pin_perfconverter_library(void)
+{
+    Dl_info info;
+    if (!dladdr((void *)&pin_perfconverter_library, &info) || !info.dli_fname)
+        return -1;
+    return dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE) ? 0 : -1;
 }

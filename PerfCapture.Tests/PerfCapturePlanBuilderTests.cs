@@ -164,7 +164,7 @@ public sealed class PerfCapturePlanBuilderTests
     {
         AssertEvent("intel_pt//u", IntelPtPrivilegeLevel.User);
         AssertEvent("intel_pt//k", IntelPtPrivilegeLevel.Kernel);
-        AssertEvent("intel_pt", IntelPtPrivilegeLevel.UserAndKernel);
+        AssertEvent("intel_pt//", IntelPtPrivilegeLevel.UserAndKernel);
     }
 
     [Test]

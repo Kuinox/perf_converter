@@ -55,6 +55,9 @@ order are exact, sub-microsecond durations are estimates. The viewer interpolate
 
 - A function entered by a jump (interface dispatch stub, tail call) still gets a frame; stubs such as
   `stub Allocate<FixupPrecode>` / `ThePreStub` appear on first calls (method preparation).
-- `[kernel]` frames are syscalls / interrupts when only user space was traced.
+- Interrupts and faults nest under the frame they interrupted. User space only (default): `[kernel]` frames are
+  syscalls and `[interrupt]` frames (`stack = 'interrupt'`) are interrupts/faults of unknown cause. Recorded
+  with `--kernel` (root): kernel frames (`stack = 'kernel'`) show the handler and what it did, e.g. page faults
+  waiting on I/O (`filemap_fault → io_schedule`).
 - Thousands of decode errors in a .NET trace mean the jitdump repair did not run (process killed, or not
   recorded with `perfconverter record`).

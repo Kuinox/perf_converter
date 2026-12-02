@@ -54,9 +54,11 @@ function hslToRgba(h, s, l) {
 }
 
 /** Colour family by kind of code, hue by function so the same function always has the same colour. */
-export function colorFor(name, isJit) {
+export function colorFor(name, isJit, isKernel = false) {
   const h = hash(shortName(name));
   const jitter = (h % 1000) / 1000;
+  if (name === '[interrupt]') return hslToRgba(300, 0.6, 0.5);
+  if (isKernel) return hslToRgba(345 + jitter * 25, 0.5, 0.42 + ((h >>> 10) % 100) / 1000); // kernel: red / rose
   if (name.startsWith('stub ') || name === 'ThePreStub') return hslToRgba(220, 0.08, 0.42 + jitter * 0.1);
   if (name === '[kernel]') return hslToRgba(0, 0.55, 0.42);
   if (name.includes('+0x')) return hslToRgba(230, 0.1, 0.34 + jitter * 0.08);

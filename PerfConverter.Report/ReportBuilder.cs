@@ -54,7 +54,9 @@ public static class ReportBuilder
             .Where(static f => f.Pid is not null && f.Tid is not null)
             .ToDictionary(static f => f.Tid!.Value, static f => (f.Path, Pid: f.Pid!.Value));
 
-        var code = options.Instructions ? new CodeBlocks(locations, log) : null;
+        // A 'record --kernel' output keeps a copy of the kernel code next to the parquet directory.
+        var kcore = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(parquetDirectory).TrimEnd('/')) ?? ".", "perf.data", "kcore_dir", "kcore");
+        var code = options.Instructions ? new CodeBlocks(locations, log, File.Exists(kcore) ? kcore : null) : null;
         var threads = new List<ThreadReport>();
         var tids = framesByTid.Keys.Union(branchFiles.Keys).ToList();
 
@@ -107,6 +109,8 @@ public static class ReportBuilder
             }
 
             var thread = WriteThread(dataDirectory, tid, branches, frames, locations, origin, options, log);
+            CpuStates.AddKernelEntries(cpuStates, tid, thread.FrameKind, thread.FrameParent, thread.FrameStart, thread.FrameDuration,
+                thread.FrameName, thread.FrameInstruction, locations.Names.Values);
             rawMarkers.MapForThread(tid, branches, origin, decodeErrors, auxLosses);
             threads.Add(thread);
             totalFrames += frames.Count;
@@ -145,6 +149,10 @@ public static class ReportBuilder
         var bytes = Directory.EnumerateFiles(dataDirectory, "*", SearchOption.AllDirectories).Sum(static f => new FileInfo(f).Length);
         return new ReportSummary(threads.Count, totalFrames, totalBranches, totalInstructions, bytes);
     }
+
+    /// <summary>Display name of a frame; synthetic interrupt frames (user-only traces) have no code location.</summary>
+    static int NameOf(FrameRow frame, int location, LocationTable locations)
+        => frame.Kind == (byte)StackFrameKind.Interrupt ? locations.Names.Intern("[interrupt]") : locations.NameId[location];
 
     sealed record FrameRow(
         ulong FrameId, ulong ParentFrameId, uint Tid, uint Depth, ulong StartTime, ulong EndTime,
@@ -196,6 +204,8 @@ public static class ReportBuilder
         public int[] FrameParent = [];
         public double[] FrameStart = [];
         public int[] FrameDepth = [];
+        public byte[] FrameKind = [];
+        public double[] FrameInstruction = [];
 
         public JsonObject ToJson() => new()
         {
@@ -339,12 +349,13 @@ public static class ReportBuilder
                 byte flags = 0;
                 if (isEntry) flags |= 1;
                 if (frame.Kind == (byte)StackFrameKind.Kernel) flags |= 2;
+                if (frame.Kind == (byte)StackFrameKind.Interrupt) flags |= 8;
                 if (locations.IsJit[location]) flags |= 4;
 
                 var span1 = record.AsSpan();
                 BinaryPrimitives.WriteDoubleLittleEndian(span1, start[i]);
                 BinaryPrimitives.WriteDoubleLittleEndian(span1[8..], end[i] - start[i]);
-                BinaryPrimitives.WriteUInt32LittleEndian(span1[16..], (uint)locations.NameId[location]);
+                BinaryPrimitives.WriteUInt32LittleEndian(span1[16..], (uint)NameOf(frame, location, locations));
                 BinaryPrimitives.WriteUInt32LittleEndian(span1[20..], (uint)frame.FrameId);
                 BinaryPrimitives.WriteUInt32LittleEndian(span1[24..], (uint)location);
                 BinaryPrimitives.WriteUInt16LittleEndian(span1[28..], (ushort)Math.Min(frame.Depth, ushort.MaxValue));
@@ -377,11 +388,14 @@ public static class ReportBuilder
         report.FrameParent = new int[n];
         report.FrameStart = start;
         report.FrameDepth = new int[n];
+        report.FrameKind = new byte[n];
+        report.FrameInstruction = startInstruction;
         for (var i = 0; i < n; i++)
         {
             var frame = frames[i];
             var location = (int)Math.Min(frame.LocationId, (ulong)(locations.Count - 1));
-            report.FrameName[i] = locations.NameId[location];
+            report.FrameName[i] = NameOf(frame, location, locations);
+            report.FrameKind[i] = frame.Kind;
             report.FrameEntry[i] = locations.SymbolOffset[location] == 0 && frame.StartReason == (byte)StackFrameBoundaryReason.Call && !locations.IsOsr[location];
             report.FrameDuration[i] = end[i] - start[i];
             report.FrameParent[i] = parent[i];

@@ -60,7 +60,7 @@ public static class StackFrameReconstruction
         processor.WriteRows(writer);
         writer.Complete();
 
-        return $"Wrote {outputFile}. Frames: {processor.Frames}, calls: {processor.Calls}, ignored calls: {processor.IgnoredCalls}, returns: {processor.Returns}, skipped returns: {processor.SkippedReturns}, ignored returns: {processor.IgnoredReturns}, resyncs: {processor.Resyncs}, unwound frames: {processor.UnwoundFrames}, trace clips: {processor.TraceClips}, aux losses: {processor.AuxLossesApplied}";
+        return $"Wrote {outputFile}. Frames: {processor.Frames}, calls: {processor.Calls}, ignored calls: {processor.IgnoredCalls}, returns: {processor.Returns}, skipped returns: {processor.SkippedReturns}, ignored returns: {processor.IgnoredReturns}, resyncs: {processor.Resyncs}, unwound frames: {processor.UnwoundFrames}, interrupts: {processor.Interrupts}, trace clips: {processor.TraceClips}, aux losses: {processor.AuxLossesApplied}";
     }
 }
 
@@ -74,6 +74,7 @@ sealed class StackReconstructionProcessor(TextWriter log)
     public ulong AuxLossesApplied { get; private set; }
     public ulong Resyncs { get; private set; }
     public ulong UnwoundFrames { get; private set; }
+    public ulong Interrupts { get; private set; }
     public ulong IgnoredReturns { get; private set; }
     public ulong IgnoredCalls { get; private set; }
 
@@ -172,18 +173,49 @@ sealed class StackReconstructionProcessor(TextWriter log)
     void ProcessBranchRow(ThreadStackState state, TraceRow row)
     {
         var flags = (DLFilterFlag)row.Flags;
+        // One stack per thread: kernel code (traced with --kernel) and interrupts nest under the user frame they
+        // interrupted instead of suspending it.
         var kind = GetStackKind(row);
         SwitchActiveStack(state, row, kind);
         var stack = state.GetStack(kind);
 
-        if ((flags & DLFilterFlag.PERF_DLFILTER_FLAG_TRACE_BEGIN) != 0)
-            ResumeTrace(state);
+        // Back in user mode: the kernel frames on top of the stack are over (iret/sysret are not plain returns).
+        if (row.CpuMode == PerfCpuMode.User)
+            CloseTopFrames(stack, row, static frame => frame.Kind == StackFrameKind.Kernel);
 
-        var isCall = IsCallBranch(row, flags);
+        var traceBegin = (flags & DLFilterFlag.PERF_DLFILTER_FLAG_TRACE_BEGIN) != 0;
+        var traceEnd = (flags & DLFilterFlag.PERF_DLFILTER_FLAG_TRACE_END) != 0;
+        var isCallFlag = (flags & DLFilterFlag.PERF_DLFILTER_FLAG_CALL) != 0;
+        if (traceBegin)
+        {
+            ResumeTrace(state);
+            // The trace resumes where it stopped: end the interrupt / syscall frames that covered the gap.
+            CloseTopFrames(stack, row, frame => frame.Kind == StackFrameKind.Interrupt || IsKernelGap(frame.LocationId));
+            if (!isCallFlag)
+                return; // 'tr strt' marks where decoding resumes; it is not a branch of the program
+        }
+
+        if (traceEnd && !isCallFlag)
+        {
+            // 'tr end': the trace stops (kernel entry when only user space is traced). Not a return: the frame goes on.
+            if ((flags & DLFilterFlag.PERF_DLFILTER_FLAG_ASYNC) != 0 && state.TraceActive)
+            {
+                stack.OpenFrames.Add(new OpenStackFrame(row.Tid, StackFrameKind.Interrupt, 0, row.Time, row.Id, row.Cpu, StackFrameBoundaryReason.Call));
+                Interrupts++;
+            }
+
+            SuspendTrace(state, row);
+            return;
+        }
+
+        var callee = GetLocation(row.AddressLocationId);
+        // An asynchronous branch into the kernel (interrupt, fault: traced with --kernel) enters its handler like a call.
+        var isAsyncKernelEntry = (flags & DLFilterFlag.PERF_DLFILTER_FLAG_ASYNC) != 0 && callee.IsKernel && row.CpuMode == PerfCpuMode.User;
+        var isCall = isAsyncKernelEntry || IsCallBranch(row, flags);
         if (isCall)
         {
             Calls++;
-            if (!IsStackCall(row))
+            if (!isAsyncKernelEntry && !IsStackCall(row))
             {
                 IgnoredCalls++;
                 return;
@@ -193,7 +225,7 @@ sealed class StackReconstructionProcessor(TextWriter log)
             var locationId = row.AddressLocationId != 0 ? row.AddressLocationId : row.IpLocationId;
             var frame = new OpenStackFrame(
                 Tid: row.Tid,
-                Kind: stack.Kind,
+                Kind: GetLocation(locationId).IsKernel ? StackFrameKind.Kernel : StackFrameKind.User,
                 LocationId: locationId,
                 ActiveStartTime: row.Time,
                 ActiveStartTrace: row.Id,
@@ -246,8 +278,27 @@ sealed class StackReconstructionProcessor(TextWriter log)
         => _functionEntries.TryGetValue(location.Function, out var entryAddress) &&
            location.RelativeAddress == entryAddress;
 
-    static StackFrameKind GetStackKind(TraceRow row)
-        => row.CpuMode == PerfCpuMode.User ? StackFrameKind.User : StackFrameKind.Kernel;
+    /// <summary>All frames of a thread live on one stack; their kind comes from their code (user, kernel, interrupt).</summary>
+    static StackFrameKind GetStackKind(TraceRow row) => StackFrameKind.User;
+
+    /// <summary>A syscall frame of a user-only trace: a call into the untraced kernel (no module, address 0).</summary>
+    bool IsKernelGap(ulong locationId)
+    {
+        var location = GetLocation(locationId);
+        return string.IsNullOrEmpty(location.Dso) && location.RelativeAddress == 0;
+    }
+
+    /// <summary>Pops the frames on top of the stack matching the predicate, ending them at this row.</summary>
+    void CloseTopFrames(StackDomainState stack, TraceRow row, Func<OpenStackFrame, bool> predicate)
+    {
+        while (stack.OpenFrames.Count > 0 && predicate(stack.OpenFrames[^1]))
+        {
+            var index = stack.OpenFrames.Count - 1;
+            var frame = stack.OpenFrames[index];
+            stack.OpenFrames.RemoveAt(index);
+            WriteFrame(frame, checked((uint)index), row.Time, row.Id, row.Cpu, StackFrameBoundaryReason.Return);
+        }
+    }
 
     void SwitchActiveStack(ThreadStackState state, TraceRow row, StackFrameKind kind)
     {
@@ -381,7 +432,7 @@ sealed class StackReconstructionProcessor(TextWriter log)
 
         state.OpenFrames.Add(new OpenStackFrame(
             Tid: row.Tid,
-            Kind: state.Kind,
+            Kind: caller.IsKernel ? StackFrameKind.Kernel : StackFrameKind.User,
             LocationId: row.IpLocationId,
             ActiveStartTime: row.Time,
             ActiveStartTrace: row.Id,
@@ -496,7 +547,7 @@ sealed class StackReconstructionProcessor(TextWriter log)
 
     static IEnumerable<StackFrameOutput> NormalizeDepths(IEnumerable<StackFrameOutput> frames)
     {
-        foreach (var group in frames.GroupBy(static frame => (frame.Tid, frame.Kind)).OrderBy(static group => group.Key.Tid).ThenBy(static group => group.Key.Kind))
+        foreach (var group in frames.GroupBy(static frame => frame.Tid).OrderBy(static group => group.Key))
         {
             var active = new List<StackFrameOutput>();
             foreach (var frame in group.OrderBy(static frame => frame, StackFrameStartComparer.Instance))
@@ -582,7 +633,7 @@ sealed class StackReconstructionProcessor(TextWriter log)
 
     readonly record struct FunctionKey(string Dso, string Symbol);
 
-    readonly record struct SourceLocationKey(string Dso, ulong RelativeAddress, string Symbol)
+    readonly record struct SourceLocationKey(string Dso, ulong RelativeAddress, string Symbol, bool IsKernel = false)
     {
         public FunctionKey Function => new(Dso, Symbol);
 
@@ -774,14 +825,16 @@ sealed class StackReconstructionProcessor(TextWriter log)
                 SourceLocationRowSchema.Projection.Id |
                 SourceLocationRowSchema.Projection.Dso |
                 SourceLocationRowSchema.Projection.RelativeAddress |
-                SourceLocationRowSchema.Projection.Symbol);
+                SourceLocationRowSchema.Projection.Symbol |
+                SourceLocationRowSchema.Projection.IsKernelIp);
 
             foreach (var row in reader)
             {
                 rows[row.Id] = new SourceLocationKey(
                     ToUtf8String(row.Dso),
                     row.RelativeAddress,
-                    ToUtf8String(row.Symbol));
+                    ToUtf8String(row.Symbol),
+                    row.IsKernelIp != 0);
             }
 
             return rows;

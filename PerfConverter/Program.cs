@@ -12,6 +12,10 @@ public unsafe class PerfDlFilter
     [DllImport("__Internal", EntryPoint = "get_perf_dlfilter_fns")]
     static extern unsafe PerfDlfilterFns* get_perf_dlfilter_fns();
 
+    // native/exports.c: keeps this library mapped after perf dlclose()s it (NativeAOT cannot be unloaded).
+    [DllImport("__Internal", EntryPoint = "pin_perfconverter_library")]
+    static extern int pin_perfconverter_library();
+
     static TraceProcessingPipeline _traceProcessingPipeline = null!;
     static MetricsPipeReporter? _metricsPipeReporter;
 
@@ -25,6 +29,8 @@ public unsafe class PerfDlFilter
         try
         {
             Console.WriteLine("DOTNET_READY");
+            if (pin_perfconverter_library() != 0)
+                Console.Error.WriteLine("warning: could not pin PerfConverter.so; perf may crash when unloading it.");
 
             var fns = get_perf_dlfilter_fns();
             int argCount;

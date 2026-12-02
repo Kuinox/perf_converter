@@ -45,6 +45,7 @@ sealed class ThreadBranches
         var branches = new ThreadBranches { Pid = pid, Tid = tid };
         var capacity = 1 << 16;
         branches.Allocate(capacity);
+        byte[] lastComm = [];
 
         using (var stream = File.OpenRead(path))
         using (var reader = TraceSampleRowSchema.CreateRowReader(
@@ -76,8 +77,12 @@ sealed class ThreadBranches
                 branches.IpLocation[i] = (uint)row.IpLocationId;
                 branches.AddressLocation[i] = (uint)row.AddressLocationId;
                 branches.Cycles[i] = row.CycCnt;
-                if (branches.Comm.Length == 0 && !row.IpComm.IsNull && !row.IpComm.Value.IsEmpty)
-                    branches.Comm = Encoding.UTF8.GetString(row.IpComm.Value);
+                // The thread's last name (a thread starting a program is named after the program only after exec).
+                if (!row.IpComm.IsNull && !row.IpComm.Value.IsEmpty && !row.IpComm.Value.SequenceEqual(lastComm))
+                {
+                    lastComm = row.IpComm.Value.ToArray();
+                    branches.Comm = Encoding.UTF8.GetString(lastComm);
+                }
             }
         }
 

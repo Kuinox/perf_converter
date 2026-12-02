@@ -121,7 +121,10 @@ static class QueryKit
         {
             var locationColumns = hasLocations
                 ? """
-                    l.symbol, l.method, l.jit_tier, l.dso, l.is_jit, l.source_file, l.source_line,
+                    l.symbol,
+                    -- kind 2: synthetic frame for the time the thread spent in the untraced kernel after an interrupt.
+                    CASE WHEN f.kind = 2 THEN '[interrupt]' ELSE l.method END AS method,
+                    l.jit_tier, l.dso, l.is_jit, l.source_file, l.source_line,
                     l.symbol_offset                      AS entry_offset,
                     -- false: the frame starts mid-function (exception catch funclet, code resumed after a catch,
                     -- or a caller rebuilt after a trace gap) or continues a call split by a trace pause.
@@ -144,7 +147,7 @@ static class QueryKit
                     nullif(f.parentFrameId, 0)           AS parent_frame_id,
                     f.tid,
                     f.depth,
-                    CASE f.kind WHEN 0 THEN 'user' ELSE 'kernel' END AS stack,
+                    CASE f.kind WHEN 0 THEN 'user' WHEN 1 THEN 'kernel' ELSE 'interrupt' END AS stack,
                     f.startTime                          AS start_time,
                     f.endTime                            AS end_time,
                     f.endTime - f.startTime              AS duration_ns,
@@ -288,7 +291,9 @@ static class QueryKit
           `duration_ns` is an upper bound.
         - `method` is never empty: `[kernel]` frames are time spent in syscalls/interrupts when only user space
           was traced (the default); `libfoo.so+0x1234` is native code without a symbol.
-        - `stack = 'kernel'` frames exist only if recorded with `--kernel`.
+        - Interrupts and faults nest in the stack under the function they interrupted. Traced with `--kernel`, their
+          frames are the kernel handlers (`stack = 'kernel'`, e.g. `asm_exc_page_fault` → `handle_mm_fault`);
+          user space only, they are one `[interrupt]` frame (`stack = 'interrupt'`) covering the time in the kernel.
         - .NET on-stack replacement (OSR) jumps into the optimized loop body through runtime helpers
           (`ClrRestoreNonvolatileContextWorker`, …); a few frames around those transitions can get the wrong parent.
         - Startup (loader, `hostfxr`, runtime init) is usually a large part of a .NET trace; filter on

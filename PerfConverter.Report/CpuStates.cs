@@ -101,6 +101,44 @@ static class CpuStates
 {
     const uint FlagCall = 1 << 1, FlagSyscall = 1 << 4, FlagAsync = 1 << 5, FlagInterrupt = 1 << 6, FlagTraceEnd = 1 << 9;
 
+    /// <summary>
+    /// With the kernel traced (record --kernel): every entry from user code into the kernel is a frame whose code
+    /// says why: the interrupt, fault or syscall handler. Each becomes a CPU state named after that cause.
+    /// </summary>
+    public static void AddKernelEntries(JsonArray output, uint tid, byte[] kind, int[] parent, double[] start, double[] duration,
+        int[] name, double[] instruction, IReadOnlyList<string> names)
+    {
+        const byte user = 0, kernel = 1;
+        for (var i = 0; i < kind.Length; i++)
+        {
+            if (kind[i] != kernel || (parent[i] >= 0 && kind[parent[i]] != user))
+                continue;
+
+            var handler = names[name[i]];
+            output.Add(new JsonArray(tid, start[i], start[i] + duration[i], Cause(handler), null,
+                instruction.Length > i ? instruction[i] : 0, handler));
+        }
+    }
+
+    /// <summary>Why the kernel was entered, from the first kernel function (x86-64 entry points).</summary>
+    public static string Cause(string handler)
+    {
+        var h = handler.ToLowerInvariant();
+        // Not a cause: the trace (re)started inside the kernel on its way back to user space, or right after
+        // the thread was scheduled back in.
+        if (h.Contains("irq_return") || h.Contains("iret") || h.Contains("swapgs_restore") || h.Contains("return_to_user"))
+            return "return to user";
+        if (h.Contains("sched_in") || h.Contains("task_switch") || h.Contains("ctx_resched") || h.Contains("schedule_tail"))
+            return "context switch";
+        if (h.Contains("page_fault")) return "page fault";
+        if (h.Contains("apic_timer") || h.Contains("timer_interrupt")) return "timer interrupt";
+        if (h.Contains("reschedule") || h.Contains("call_function") || h.Contains("irq_work")) return "IPI";
+        if (h.Contains("syscall") || h.Contains("sysenter")) return "syscall";
+        if (h.Contains("common_interrupt") || h.Contains("spurious") || h.Contains("_irq")) return "device interrupt";
+        if (h.StartsWith("asm_exc_", StringComparison.Ordinal) || h.StartsWith("exc_", StringComparison.Ordinal)) return "exception";
+        return "kernel";
+    }
+
     public static void Add(JsonArray output, ThreadBranches branches, IReadOnlyList<(ulong Time, uint Cpu, bool Out, bool Preempt)> switches, ulong origin)
     {
         if (branches.Count == 0)

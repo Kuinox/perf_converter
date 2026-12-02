@@ -14,8 +14,13 @@ namespace PerfConverter.Report;
 /// therefore gives the exact executed instructions. Code bytes are read from the DSO or jitted image file:
 /// perf's DSO-relative address is <c>ip - map.start + map.pgoff</c>, i.e. a file offset.
 /// </remarks>
-sealed class CodeBlocks(LocationTable locations, TextWriter log)
+sealed class CodeBlocks(LocationTable locations, TextWriter log, string? kcorePath = null)
 {
+    // Kernel code (traced with --kernel): perf saves the kernel and module text in perf.data/kcore_dir/kcore,
+    // an ELF core file whose PT_LOAD segments map kernel virtual addresses to file offsets.
+    readonly List<(ulong Address, ulong Size, long Offset)> _kcoreSegments = ReadKcoreSegments(kcorePath);
+    readonly SafeFileHandle? _kcore = kcorePath is not null && File.Exists(kcorePath) ? File.OpenHandle(kcorePath) : null;
+
     const int MaxBlockBytes = 1 << 16;
     const int MaxInstructions = 4096;
 
@@ -65,10 +70,25 @@ sealed class CodeBlocks(LocationTable locations, TextWriter log)
             return 0;
 
         var dso = locations.DsoPath[startLocation];
-        if (dso.Length == 0 || dso[0] == '[' || locations.DsoId[startLocation] != locations.DsoId[endLocation])
+        if (dso.Length == 0 || locations.DsoId[startLocation] != locations.DsoId[endLocation])
             return 0;
 
-        var handle = Open(dso);
+        // Kernel and kernel modules ('[kernel.kallsyms]', '[ext4]', …): from kcore, by absolute address.
+        // Other '[…]' maps ([vdso], [anon], …) have no file.
+        SafeFileHandle? handle;
+        long offset;
+        if (dso[0] == '[')
+        {
+            if (_kcore is null || dso == "[vdso]" || !TryKcoreOffset(start, end - start + 15, out offset))
+                return 0;
+            handle = _kcore;
+        }
+        else
+        {
+            handle = Open(dso);
+            offset = (long)locations.RelativeAddress[startLocation];
+        }
+
         if (handle is null)
             return 0;
 
@@ -76,7 +96,7 @@ sealed class CodeBlocks(LocationTable locations, TextWriter log)
         int read;
         try
         {
-            read = RandomAccess.Read(handle, _buffer.AsSpan(0, length), (long)locations.RelativeAddress[startLocation]);
+            read = RandomAccess.Read(handle, _buffer.AsSpan(0, length), offset);
         }
         catch (IOException)
         {
@@ -121,6 +141,52 @@ sealed class CodeBlocks(LocationTable locations, TextWriter log)
         return _blocks.Count - 1;
     }
 
+    bool TryKcoreOffset(ulong address, ulong length, out long offset)
+    {
+        foreach (var (segmentAddress, size, segmentOffset) in _kcoreSegments)
+        {
+            if (address >= segmentAddress && address + length <= segmentAddress + size)
+            {
+                offset = segmentOffset + (long)(address - segmentAddress);
+                return true;
+            }
+        }
+
+        offset = 0;
+        return false;
+    }
+
+    static List<(ulong Address, ulong Size, long Offset)> ReadKcoreSegments(string? path)
+    {
+        var segments = new List<(ulong, ulong, long)>();
+        if (path is null || !File.Exists(path))
+            return segments;
+
+        using var file = File.OpenRead(path);
+        var header = new byte[64];
+        if (file.Read(header) < 64 || header[0] != 0x7f || header[1] != (byte)'E' || header[4] != 2 /* 64-bit */)
+            return segments;
+
+        var programHeaders = (long)BinaryPrimitives.ReadUInt64LittleEndian(header.AsSpan(0x20));
+        var entrySize = BinaryPrimitives.ReadUInt16LittleEndian(header.AsSpan(0x36));
+        var count = BinaryPrimitives.ReadUInt16LittleEndian(header.AsSpan(0x38));
+        var entry = new byte[entrySize];
+        for (var i = 0; i < count; i++)
+        {
+            file.Position = programHeaders + (long)i * entrySize;
+            if (file.Read(entry) < 56)
+                break;
+            if (BinaryPrimitives.ReadUInt32LittleEndian(entry) != 1) // PT_LOAD
+                continue;
+
+            segments.Add((BinaryPrimitives.ReadUInt64LittleEndian(entry.AsSpan(16)),   // p_vaddr
+                BinaryPrimitives.ReadUInt64LittleEndian(entry.AsSpan(32)),               // p_filesz
+                (long)BinaryPrimitives.ReadUInt64LittleEndian(entry.AsSpan(8))));        // p_offset
+        }
+
+        return segments;
+    }
+
     int Fail()
     {
         _failures++;
@@ -160,6 +226,7 @@ sealed class CodeBlocks(LocationTable locations, TextWriter log)
     /// </summary>
     public void Write(string dataDirectory)
     {
+        _kcore?.Dispose();
         foreach (var handle in _files.Values)
             handle?.Dispose();
         _files.Clear();

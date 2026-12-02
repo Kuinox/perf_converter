@@ -177,10 +177,14 @@ static class RecordCommand
         {
             if (File.Exists(stale))
                 File.Delete(stale);
+            else if (Directory.Exists(stale))
+                Directory.Delete(stale, recursive: true);
         }
 
         var recordExitCode = await RunInheritingConsoleAsync(plan.RecordCommand);
-        if (!File.Exists(perfData) || new FileInfo(perfData).Length == 0)
+        // With --kernel (--kcore) perf writes perf.data as a directory (data + a copy of kernel code).
+        var wroteData = File.Exists(perfData) ? new FileInfo(perfData).Length > 0 : Directory.Exists(perfData);
+        if (!wroteData)
         {
             Console.Error.WriteLine($"perf record failed (exit {recordExitCode}) and wrote no data.");
             PrintPermissionHint(settings);

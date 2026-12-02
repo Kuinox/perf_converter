@@ -48,7 +48,7 @@ Publishing the CLI also publishes the NativeAOT dlfilter `PerfConverter.so` next
 ```
 perfconverter record [options] -- <command> [args...]
   -o, --output <dir>      output directory (default ./trace-<timestamp>)
-  --kernel                also trace kernel code (root)
+  --kernel                also trace kernel code (root): interrupt / fault / syscall causes and kernel stacks
   --cycle-accurate        cyc/mtc packets: finer timestamps, bigger trace
   --aux-buffer-mb <n>     Intel PT buffer per CPU (default 64); too small => data loss (aux_loss)
   --instructions          also emit a row per instruction (huge)
@@ -115,6 +115,12 @@ requests also works for browsing without the agent.
 - **CPU lane**: under each thread header, when the thread was not running its own code: interrupts and
   faults, system calls, and off-CPU time (preempted or blocked, from context switches), which also
   shades the frames.
+- **Interrupts in the stack**: an interrupt or fault nests under the function it interrupted, so the stack
+  continues across it. Recorded with `--kernel` (root), its frames are the kernel's: what caused it
+  (`asm_exc_page_fault`, `asm_sysvec_apic_timer_interrupt`, a syscall…) and what the kernel did (e.g.
+  `filemap_fault → io_schedule`: a major fault waiting for disk). The CPU lane names the cause; kernel code
+  is disassembled from the kernel copy perf saves (`perf.data/kcore_dir`). User space only, the interrupt is
+  one `[interrupt]` frame covering the time in the kernel.
 - **Instruction counts**: every frame has its exact executed instruction count (total and self; cycles and
   IPC when recorded with `--cycle-accurate`), on its label and in its details. "Executed instructions"
   lists the frame's instruction stream with loops collapsed (`×2000 Leaf …`), and each block's disassembly.

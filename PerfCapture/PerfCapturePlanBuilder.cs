@@ -254,7 +254,7 @@ public static class PerfCapturePlanBuilder
         };
 
         if (terms.Length == 0 && privilege.Length == 0)
-            return "intel_pt";
+            return "intel_pt//"; // perf (6.x) rejects a bare "intel_pt"
 
         return $"intel_pt/{terms}/{privilege}";
     }

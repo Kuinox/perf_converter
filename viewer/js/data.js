@@ -3,7 +3,7 @@
 
 export const FRAME_RECORD = 32;      // f64 start, f64 dur, u32 name, u32 frameId, u32 location, u16 depth, u8 flags, u8 reasons
 export const BRANCH_RECORD = 16;     // f64 vtime, u32 block, u16 flags, u16 reserved
-export const FLAG_ENTRY = 1, FLAG_KERNEL = 2, FLAG_JIT = 4;
+export const FLAG_ENTRY = 1, FLAG_KERNEL = 2, FLAG_JIT = 4, FLAG_INTERRUPT = 8;
 export const REASONS = ['call', 'trace_resume', 'return', 'trace_end', 'aux_loss', 'end_of_input', 'unwound'];
 
 /** A parsed block of frame records, zero-copy typed-array views over the fetched bytes. */
