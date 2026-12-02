@@ -11,6 +11,7 @@
     <div class="brand">⚡ <b>Trace</b> <span id="trace-title"></span></div>
     <input id="search" type="search" placeholder="Highlight functions…  ( / )" autocomplete="off" spellcheck="false">
     <span id="search-count" class="muted"></span>
+    <span id="kernel-badge" class="badge warn hidden" title="This trace was recorded without the kernel: time the threads spent in interrupts, faults and system calls is shown as a dark hole with no stack. Record with 'perfconverter record --kernel' (root) to see the kernel handlers and what caused each interrupt.">kernel not recorded</span>
     <div class="spacer"></div>
     <div class="segmented" title="X axis: time, or instructions executed by each thread (exact, no timestamp interpolation)">
       <button data-axis="time" class="active">Time</button><button data-axis="instructions">Instructions</button>

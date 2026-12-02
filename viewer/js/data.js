@@ -157,6 +157,8 @@ export class ReportData {
       this.cpuStates.get(tid).push(state);
     }
     for (const list of this.cpuStates.values()) list.sort((a, b) => a[1] - b[1]);
+    // Was the kernel traced (record --kernel)? Then kernel entries have handler names.
+    this.kernelTraced = (markers.cpuStates ?? []).some(state => state[6]);
     // Decode errors by thread: [tid, start, code, message, ip, end, lostNs, instruction].
     this.decodeErrors = new Map();
     for (const e of markers.decodeErrors ?? []) {

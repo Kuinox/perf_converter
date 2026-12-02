@@ -89,3 +89,6 @@ label.check { display: inline-flex; gap: 4px; align-items: center; font-size: 12
 .stream-row .addr { color: var(--muted); display: inline-block; width: 13ch; }
 .stream-row.k1 { border-left-color: #3fb860; } .stream-row.k2 { border-left-color: #e05252; }
 .stream-row.k3 { border-left-color: #a46fd8; } .stream-row.k4 { border-left-color: #e0b030; }
+
+#kernel-badge { cursor: pointer; }
+.warn { color: var(--warn); }

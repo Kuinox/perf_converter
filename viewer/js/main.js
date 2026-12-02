@@ -41,6 +41,10 @@ async function main() {
   setupMarkers();
   setupSplitter();
   $('#fit').onclick = () => timeline.fitAll();
+  if (!data.kernelTraced) {
+    $('#kernel-badge').classList.remove('hidden');
+    $('#kernel-badge').onclick = () => selectTab('markers');
+  }
   for (const b of document.querySelectorAll('[data-axis]')) b.onclick = () => timeline.setAxis(b.dataset.axis);
   if (!data.maxInstructions) document.querySelector('[data-axis=instructions]').disabled = true;
   $('#show-counts').onchange = e => { timeline.showInstructionCounts = e.target.checked; timeline.invalidate(); };
@@ -105,7 +109,7 @@ function showTooltip(hit, x, y) {
   if (!hit || hit.header || (hit.frameId === undefined && !hit.lane && !hit.cpuState)) { tip.classList.add('hidden'); return; }
   let html;
   if (hit.cpuState) {
-    html = `<b>${escapeHtml(STATE_TEXT[hit.kind]?.[0] ?? hit.kind)}</b>${hit.handler ? ` <span class="mono">${escapeHtml(hit.handler)}</span>` : ''} · ${formatDuration(hit.end - hit.start)}${hit.cpu !== null && hit.cpu !== undefined ? ` · cpu ${hit.cpu}` : ''}<br><span class="muted">${escapeHtml(STATE_TEXT[hit.kind]?.[1] ?? '')}</span>`;
+    html = `<b>${escapeHtml(STATE_TEXT[hit.kind]?.[0] ?? hit.kind)}</b>${hit.handler ? ` <span class="mono">${escapeHtml(hit.handler)}</span>` : ''} · ${formatDuration(hit.end - hit.start)}${hit.cpu !== null && hit.cpu !== undefined ? ` · cpu ${hit.cpu}` : ''}<br><span class="muted">${escapeHtml(STATE_TEXT[hit.kind]?.[1] ?? '')}</span>${hit.notRecorded ? '<br><span class="warn">No stack: the kernel was not recorded. Record with --kernel (root) to see what ran.</span>' : ''}`;
   } else if (hit.lane) {
     const name = hit.name !== undefined ? shortName(data.names[hit.name]) : 'code';
     html = `<b>${escapeHtml(name)}</b><br>`;
@@ -243,6 +247,7 @@ function showCpuStateDetails(entry) {
       <dt>Start</dt><dd>${(entry.start / 1e6).toFixed(6)} ms</dd>
       <dt>Thread</dt><dd>${escapeHtml(entry.track.thread.name)} ${entry.tid}</dd>
       ${entry.handler ? `<dt>Handler</dt><dd class="mono">${escapeHtml(entry.handler)}</dd>` : ''}
+      ${entry.notRecorded || (!data.kernelTraced && ['interrupt', 'syscall', 'kernel'].includes(entry.kind)) ? `<dt>Kernel</dt><dd><span class="badge warn">not recorded</span> no stack is known for this time; record with <code>--kernel</code> (root) to see the kernel code</dd>` : ''}
       ${entry.cpu !== null && entry.cpu !== undefined ? `<dt>CPU</dt><dd>${entry.cpu}</dd>` : ''}
       ${entry.kind === 'lost' ? `<dt>Lost</dt><dd>${formatDuration(entry.lostNs)} of trace (perf clock)</dd><dt>Error</dt><dd>${entry.code}: ${escapeHtml(entry.message)}</dd><dt>At</dt><dd class="mono">${escapeHtml(entry.ip)}</dd>`
         : `<dt>On this thread</dt><dd>${same.length.toLocaleString()} × ${escapeHtml(title.toLowerCase())}, ${formatDuration(total)} in total</dd>`}
@@ -450,6 +455,7 @@ function setupMarkers() {
   $('#tab-markers').innerHTML = `
     <p>${errors.length ? `<span class="badge warn">${errors.length.toLocaleString()} decode errors</span>` : '<span class="badge ok">no decode errors</span>'}
        ${losses.length ? `<span class="badge warn">${losses.length.toLocaleString()} buffer losses</span>` : '<span class="badge ok">no buffer loss</span>'}</p>
+    <p>${data.kernelTraced ? '<span class="badge ok">kernel recorded</span> interrupts, faults and syscalls show the kernel code that ran.' : '<span class="badge warn">kernel not recorded</span> Interrupts, faults and system calls are holes in the stack (dark bands): the trace only covers user space. Record with <code>perfconverter record --kernel</code> (root) to see what caused them.'}</p>
     <p class="muted">A decode error means Intel PT decoding lost the trace until it resynchronised (usually microseconds): calls in that window are missing. A buffer loss means the trace buffer overflowed. Both are drawn as red / orange ticks on the thread headers.</p>
     ${byMessage.size ? `<h3>By kind</h3><ul class="list">${[...byMessage].map(([k, v]) => `<li><span class="n">${escapeHtml(k)}</span><span class="d">${v}</span></li>`).join('')}</ul>` : ''}
     ${errors.length ? `<h3>Decode errors</h3><ul class="list" id="error-list">${errors.slice(0, 500).map((e, i) => `<li data-i="${i}"><span class="n mono">${(e[1] / 1e6).toFixed(6)} ms · tid ${e[0]} · ${escapeHtml(e[4])}</span><span class="d">lost ${formatDuration(e[6] ?? 0)} · ${e[2]}</span></li>`).join('')}</ul>` : ''}

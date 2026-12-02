@@ -32,6 +32,7 @@ export const STATE_COLORS = {
   'return to user': pack(150, 110, 90), 'context switch': pack(120, 125, 135),
 };
 const LOST_SHADE = pack(255, 40, 40, 46);
+const KERNEL_GAP = pack(52, 36, 62);       // time in the kernel that was not recorded: no stack is known
 const OFF_CPU = new Set(['preempted', 'blocked']);
 
 function pack(r, g, b, a = 255) { return ((a << 24) | (b << 16) | (g << 8) | r) >>> 0; }
@@ -57,6 +58,13 @@ export class Timeline {
     this.highlightLabel = '';
     this.annotations = [];        // {tid, start, end, text, color}
     this.colors = new Uint32Array(data.names.length);
+    // Frames standing for kernel time that was not traced: drawn as a hole in the stack, not as a frame.
+    this.gapNames = new Uint8Array(data.names.length);
+    const interruptName = data.names.indexOf('[interrupt]');
+    if (interruptName >= 0) this.gapNames[interruptName] = 1;
+    const kernelName = data.names.indexOf('[kernel]');
+    if (kernelName >= 0 && !data.kernelTraced) this.gapNames[kernelName] = 2;
+    this.trackGaps = new Map();
     this.labelCache = new Map();
     this.visible = [];            // hit-test entries
     this.hover = null;
@@ -318,6 +326,8 @@ export class Timeline {
       const firstRow = Math.max(0, Math.floor((RULER - rowsTop) / ROW));
       const lastRow = Math.min(thread.maxDepth, Math.floor((H - rowsTop) / ROW));
       if (lastRow < firstRow) continue;
+      const gaps = [];
+      const labelStart = labels.length;
 
       // Levels whose frames can be >= MIN_RECT_PX wide at this zoom.
       const maxLevel = Math.floor(1 + Math.log2(thread.levelZeroSpan / (this.data.manifest.pixelsPerSpan * MIN_RECT_PX * nsEq)));
@@ -337,6 +347,13 @@ export class Timeline {
             const duration = f64[i * 4 + 1];
             if (start + duration < t0) continue;
             const depth = frames.u16[i * 16 + 14];
+            const gapKind = this.gapNames[frames.u32[i * 8 + 4]];
+            if (gapKind) {
+              // Untraced kernel time (interrupt, fault, syscall): no stack is known there.
+              const gw = duration / nsPerPx;
+              if (gw >= MIN_RECT_PX) gaps.push({ x: (start - t0) / nsPerPx, w: Math.max(1, gw), kind: gapKind === 1 ? 'interrupt' : 'syscall', start: frames.f64[i * 4], end: frames.f64[i * 4] + frames.f64[i * 4 + 1] });
+              continue;
+            }
             if (depth < firstRow || depth > lastRow) continue;
             let w = duration / nsPerPx;
             if (w < MIN_RECT_PX) continue;
@@ -358,6 +375,7 @@ export class Timeline {
           }
         }
       }
+      this.drawKernelGaps(track, gaps, rowsTop, labels, labelStart);
     }
 
     this.drawMarkers(r);
@@ -431,6 +449,31 @@ export class Timeline {
         }
         this.renderer.push(x, laneTop + 1, Math.max(1, x1 - x), LANE - 2, color);
         if (x1 - x >= 60 && code && block) labels.push({ x, y: laneTop + 1, w: x1 - x, name: code.name(block) });
+      }
+    }
+  }
+
+  /** Holes in the stack where the thread was in the untraced kernel: covers the frames and clips their labels. */
+  drawKernelGaps(track, gaps, rowsTop, labels, labelStart) {
+    this.trackGaps.set(track, gaps);
+    if (!gaps.length) return;
+    const height = (track.thread.maxDepth + 1) * ROW;
+    let lastPixel = -Infinity;
+    for (const g of gaps) {
+      if (g.x + g.w < 0 || g.x > this.width) continue;
+      if (g.w < 2 && Math.floor(g.x) <= lastPixel) continue;
+      lastPixel = Math.floor(g.x + g.w);
+      this.renderer.push(g.x, rowsTop, g.w, height, KERNEL_GAP);
+      if (g.w > 150) labels.push({ x: g.x, y: Math.max(rowsTop, RULER + 4), w: g.w, text: `${g.kind === 'interrupt' ? 'interrupt' : 'syscall'} · kernel not recorded (record --kernel)`, hint: true });
+    }
+    // Frame labels must not show through a hole.
+    for (let k = labelStart; k < labels.length; k++) {
+      const label = labels[k];
+      if (label.hint || label.text) continue;
+      for (const g of gaps) {
+        if (g.x + g.w <= label.x || g.x >= label.x + label.w) continue;
+        if (g.x <= label.x + 4) { label.w = 0; break; }
+        label.w = Math.min(label.w, g.x - label.x);
       }
     }
   }
@@ -604,6 +647,11 @@ export class Timeline {
       if (y < top + HEADER + STATE) return this.hitCpuState(track, x);
       if (y < top + HEADER + STATE + LANE) return this.hitLane(track, x);
       const depth = Math.floor((y - top - HEADER - STATE - LANE) / ROW);
+      for (const g of this.trackGaps.get(track) ?? []) {
+        if (x >= g.x - 1 && x <= g.x + g.w + 1) {
+          return { cpuState: true, track, tid: track.thread.tid, kind: g.kind, start: g.start, end: g.end, notRecorded: true };
+        }
+      }
       const instructionsAxis = this.axis === 'instructions';
       let best = null, bestDistance = Infinity;
       const v = this.visible;
